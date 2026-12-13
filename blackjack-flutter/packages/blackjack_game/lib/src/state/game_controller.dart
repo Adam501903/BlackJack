@@ -1,0 +1,157 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../data/game_socket_client.dart';
+import '../host/game_host.dart';
+import '../models/game_launch_config.dart';
+import '../models/game_snapshot.dart';
+
+enum ConnectionPhase { connecting, connected, reconnecting, failed }
+
+class GameController extends ChangeNotifier {
+  GameController({required this.launch, required this.host});
+
+  final GameLaunchConfig launch;
+  final GameHost host;
+  GameSocketClient? _client;
+  GameSnapshot? snapshot;
+  ConnectionPhase connectionPhase = ConnectionPhase.connecting;
+  String? errorMessage;
+  bool _disposed = false;
+
+  Future<void> connect() async {
+    if (launch.role != GameViewerRole.player) {
+      _setFailure('Spectator access is not enabled for this game.');
+      return;
+    }
+    try {
+      final token = await host.getIdToken();
+      if (_disposed) return;
+      if (token == null || token.isEmpty) {
+        _setFailure(
+            'Your sign-in session has expired. Return to the host and sign in again.');
+        return;
+      }
+      _client?.dispose();
+      _client = GameSocketClient(
+        launch: launch,
+        token: token,
+        onSnapshot: _acceptSnapshot,
+        onStatus: (connected) {
+          connectionPhase = connected
+              ? ConnectionPhase.connected
+              : ConnectionPhase.reconnecting;
+          _notify();
+        },
+        onError: (message) {
+          errorMessage = message;
+          _notify();
+        },
+      )..connect();
+    } catch (error) {
+      _setFailure('Unable to connect to the table: $error');
+    }
+  }
+
+  void placeBet(int amount) {
+    final current = snapshot;
+    if (current == null || current.phase != 'BETTING') return;
+    errorMessage = null;
+    try {
+      _client?.placeBet(amount, current.revision);
+    } catch (error) {
+      errorMessage = 'Could not place bet: $error';
+    }
+    _notify();
+  }
+
+  void act(String action) {
+    final current = snapshot;
+    if (current == null || !current.legalActions.contains(action)) return;
+    errorMessage = null;
+    try {
+      _client?.action(action, current.revision);
+    } catch (error) {
+      errorMessage = 'Could not send action: $error';
+    }
+    _notify();
+  }
+
+  void continuePractice() {
+    final current = snapshot;
+    if (current == null ||
+        !current.practiceMode ||
+        current.phase != 'COMPLETE' ||
+        (current.self?.chips ?? 0) < 10) {
+      return;
+    }
+    errorMessage = null;
+    _client?.continuePractice(current.revision);
+    _notify();
+  }
+
+  void restartPractice() {
+    final current = snapshot;
+    if (current == null ||
+        !current.practiceMode ||
+        (current.phase != 'COMPLETE' && current.phase != 'BETTING') ||
+        (current.self?.chips ?? 0) >= 10 ||
+        (current.phase == 'BETTING' && (current.self?.betPlaced ?? true))) {
+      return;
+    }
+    errorMessage = null;
+    _client?.restartPractice(current.revision);
+    _notify();
+  }
+
+  Future<void> leave() async {
+    try {
+      await _client?.leaveGame();
+    } catch (error) {
+      errorMessage = 'The table could not confirm your exit: $error';
+      _notify();
+    }
+    await host.onLeaveRequested(launch.gameId, launch.role);
+    host.onReturnToLobby();
+  }
+
+  void _acceptSnapshot(GameSnapshot next) {
+    if (_disposed || next.revision <= (snapshot?.revision ?? -1)) return;
+    if (next.selfPlayerId != launch.viewerId ||
+        (launch.matchId != null && next.matchId != launch.matchId)) {
+      _setFailure(
+          'The game server returned a snapshot for a different player.');
+      return;
+    }
+    snapshot = next;
+    errorMessage = null;
+    if (next.phase == 'COMPLETE' && !next.practiceMode) {
+      unawaited(host.onGameFinished(launch.gameId).then<void>(
+        (_) {},
+        onError: (Object error) {
+          errorMessage = 'Host session release failed: $error';
+          _notify();
+        },
+      ));
+    }
+    _notify();
+  }
+
+  void _setFailure(String message) {
+    connectionPhase = ConnectionPhase.failed;
+    errorMessage = message;
+    _notify();
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _client?.dispose();
+    super.dispose();
+  }
+}
