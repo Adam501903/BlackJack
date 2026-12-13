@@ -26,12 +26,18 @@ export interface Player {
   chips: number;
   betPlaced: boolean;
   netPoints: number;
+  /** Pressed continue after a finished hand; the next hand deals once every active player is ready. */
+  ready: boolean;
+  /** Set once a multiplayer player can no longer play: busted (out of chips) or left. They may still spectate. */
+  out?: 'busted' | 'left';
 }
 
 export interface GameState {
   readonly gameId: string;
   readonly matchId: number;
   readonly practiceMode: boolean;
+  /** Lobby games: broke players are knocked out (no refill) and the game ends when at most one player is left (none, solo). */
+  readonly elimination: boolean;
   revision: number;
   phase: Phase;
   readonly players: Player[];
@@ -42,6 +48,8 @@ export interface GameState {
   readonly allowSpectating: boolean;
   readonly createdAt: number;
   endedAt?: number;
+  gameOver?: boolean;
+  winnerId?: string;
 }
 
 export interface PlayerView {
@@ -60,6 +68,8 @@ export interface PlayerView {
   readonly chips: number;
   readonly betPlaced: boolean;
   readonly netPoints: number;
+  readonly ready: boolean;
+  readonly out?: 'busted' | 'left';
 }
 
 export interface GameView {
@@ -84,6 +94,8 @@ export interface GameView {
     readonly legalActions: readonly ActionKind[];
   };
   readonly outcome?: string;
+  readonly gameOver: boolean;
+  readonly winnerId?: string;
 }
 
 export interface RandomSource {
@@ -139,6 +151,7 @@ export function createGame(input: {
   players: readonly { id: string; name: string }[];
   allowSpectating?: boolean;
   practiceMode?: boolean;
+  elimination?: boolean;
   now?: number;
   deck?: Card[];
 }): GameState {
@@ -152,6 +165,7 @@ export function createGame(input: {
     gameId: input.gameId,
     matchId: input.matchId,
     practiceMode: input.practiceMode ?? false,
+    elimination: input.elimination ?? false,
     revision: 0,
     phase: 'BETTING',
     players: input.players.map((player) => ({
@@ -161,6 +175,7 @@ export function createGame(input: {
       chips: 1000,
       betPlaced: false,
       netPoints: 0,
+      ready: false,
     })),
     dealer: { cards: [], wager: 0, stood: false, doubled: false, split: false, splitAces: false },
     deck: input.deck ?? createShuffledDeck(),
@@ -186,16 +201,20 @@ function prepareNextRound(state: GameState): void {
   for (const player of state.players) {
     player.hands = [];
     player.betPlaced = false;
+    player.ready = false;
   }
 }
 
 export function continuePracticeRound(state: GameState, playerId: string): void {
   if (!state.practiceMode) throw new Error('NOT_PRACTICE');
   if (state.phase !== 'COMPLETE') throw new Error('NOT_COMPLETE');
+  if (state.gameOver) throw new Error('GAME_OVER');
   const player = state.players.find((seat) => seat.id === playerId);
   if (!player) throw new Error('NOT_A_PLAYER');
+  if (player.out) throw new Error('ELIMINATED');
   if (player.chips < 10) throw new Error('NOT_BROKE');
-  prepareNextRound(state);
+  player.ready = true;
+  if (activePlayers(state).every((seat) => seat.ready)) prepareNextRound(state);
   state.revision += 1;
 }
 
@@ -206,6 +225,8 @@ export function restartPractice(state: GameState, playerId: string): void {
   }
   const player = state.players.find((seat) => seat.id === playerId);
   if (!player) throw new Error('NOT_A_PLAYER');
+  // Multiplayer players who go broke are busted out instead of refilled.
+  if (state.elimination || player.out) throw new Error('ELIMINATED');
   if (player.chips >= 10) throw new Error('NOT_BROKE');
   if (state.phase === 'BETTING' && player.betPlaced) throw new Error('BET_ALREADY_PLACED');
   player.chips = 1000;
@@ -269,6 +290,67 @@ function finishRound(state: GameState, now: number): void {
   }
   state.phase = 'COMPLETE';
   state.endedAt = now;
+  if (state.elimination) {
+    for (const player of activePlayers(state)) if (player.chips < 10) player.out = 'busted';
+  }
+  checkGameOver(state, now);
+}
+
+function activePlayers(state: GameState): Player[] {
+  return state.players.filter((player) => !player.out);
+}
+
+/** Between rounds, a multiplayer game ends once at most one player is still in; a solo game once its player is out. */
+function checkGameOver(state: GameState, now: number): void {
+  if (!state.elimination || state.gameOver) return;
+  if (state.phase !== 'BETTING' && state.phase !== 'COMPLETE') return;
+  const active = activePlayers(state);
+  const multiplayer = state.players.length > 1;
+  if (active.length > (multiplayer ? 1 : 0)) return;
+  for (const player of active) {
+    if (state.phase === 'BETTING' && player.betPlaced) {
+      player.chips += player.hands[0].wager;
+      player.netPoints = player.chips - 1000;
+      player.hands = [];
+      player.betPlaced = false;
+    }
+  }
+  state.phase = 'COMPLETE';
+  state.gameOver = true;
+  // No winnerId means the dealer won (solo player broke, or everyone busted in the same round).
+  if (multiplayer && active[0]) state.winnerId = active[0].id;
+  state.endedAt = now;
+}
+
+/** A multiplayer player leaves (or stops spectating); the rest of the table keeps playing. */
+export function leaveGame(state: GameState, playerId: string, now = Date.now()): void {
+  const player = state.players.find((seat) => seat.id === playerId);
+  if (!player) throw new Error('NOT_A_PLAYER');
+  if (player.out === 'left') return;
+  const wasActive = !player.out;
+  player.out = 'left';
+  // A busted spectator leaving mid-game changes no play, so it must not invalidate other players' turns.
+  if (!wasActive && !state.gameOver) return;
+  if (wasActive && !state.gameOver) {
+    if (state.phase === 'BETTING') {
+      if (player.betPlaced) player.chips += player.hands[0].wager;
+      player.hands = [];
+      player.betPlaced = false;
+      const active = activePlayers(state);
+      if (active.length > 1 && active.every((seat) => seat.betPlaced)) beginPlay(state, now);
+    } else if (state.phase === 'PLAYING') {
+      for (const hand of player.hands) finishHand(hand);
+      if (state.players[state.currentSeat] === player) {
+        nextHand(state);
+        settleAfterPlayers(state, now);
+      }
+    } else if (state.phase === 'COMPLETE') {
+      const active = activePlayers(state);
+      if (active.length > 1 && active.every((seat) => seat.ready)) prepareNextRound(state);
+    }
+    checkGameOver(state, now);
+  }
+  state.revision += 1;
 }
 
 function settleAfterPlayers(state: GameState, now: number): void {
@@ -281,7 +363,7 @@ function settleAfterPlayers(state: GameState, now: number): void {
 }
 
 function beginPlay(state: GameState, now: number): void {
-  for (const player of state.players) {
+  for (const player of activePlayers(state)) {
     player.hands = [{ cards: [draw(state), draw(state)], wager: player.hands[0].wager, stood: false, doubled: false, split: false, splitAces: false }];
   }
   state.dealer.cards = [draw(state), draw(state)];
@@ -289,12 +371,12 @@ function beginPlay(state: GameState, now: number): void {
   state.currentHand = -1;
   const dealerNatural = handValue(state.dealer.cards).total === 21;
   if (dealerNatural) {
-    for (const player of state.players) finishHand(player.hands[0]);
+    for (const player of activePlayers(state)) finishHand(player.hands[0]);
     state.phase = 'DEALER';
     finishRound(state, now);
     return;
   }
-  for (const player of state.players) {
+  for (const player of activePlayers(state)) {
     if (isNatural(player.hands[0])) finishHand(player.hands[0]);
   }
   nextHand(state);
@@ -305,6 +387,7 @@ export function placeBet(state: GameState, playerId: string, amount: number, now
   if (state.phase !== 'BETTING') throw new Error('NOT_BETTING');
   const player = state.players.find((seat) => seat.id === playerId);
   if (!player) throw new Error('NOT_A_PLAYER');
+  if (player.out) throw new Error('ELIMINATED');
   if (player.betPlaced) throw new Error('BET_ALREADY_PLACED');
   if (!Number.isInteger(amount) || amount < 10 || amount > 500 || amount % 2 !== 0 || amount > player.chips) {
     throw new Error('INVALID_BET');
@@ -312,7 +395,7 @@ export function placeBet(state: GameState, playerId: string, amount: number, now
   player.chips -= amount;
   player.betPlaced = true;
   player.hands = [{ cards: [], wager: amount, stood: false, doubled: false, split: false, splitAces: false }];
-  if (state.players.every((seat) => seat.betPlaced)) beginPlay(state, now);
+  if (activePlayers(state).every((seat) => seat.betPlaced)) beginPlay(state, now);
   state.revision += 1;
 }
 
@@ -391,7 +474,7 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
     revision: state.revision,
     phase: state.phase,
     serverTimeMs: now,
-    players: state.players.map((player) => ({
+    players: state.players.filter((player) => player.out !== 'left').map((player) => ({
       id: player.id,
       name: player.name,
       hands: player.hands.map((hand) => ({
@@ -407,6 +490,8 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
       chips: player.chips,
       betPlaced: player.betPlaced,
       netPoints: player.netPoints,
+      ready: player.ready,
+      ...(player.out ? { out: player.out } : {}),
     })),
     dealer: {
       cards: dealerCards,
@@ -415,7 +500,9 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
     },
     ...(currentPlayer ? { currentPlayerId: currentPlayer.id, currentHandIndex: state.currentHand } : {}),
     self: { playerId, legalActions: legalActions(state, playerId) },
-    ...(state.phase === 'COMPLETE' ? { outcome: 'Round complete' } : {}),
+    ...(state.phase === 'COMPLETE' ? { outcome: state.gameOver ? 'Game over' : 'Round complete' } : {}),
+    gameOver: state.gameOver ?? false,
+    ...(state.winnerId ? { winnerId: state.winnerId } : {}),
   };
 }
 
@@ -431,7 +518,7 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
     revision: state.revision,
     phase: state.phase,
     serverTimeMs: now,
-    players: state.players.map((player) => ({
+    players: state.players.filter((player) => player.out !== 'left').map((player) => ({
       id: player.id,
       name: player.name,
       hands: player.hands.map((hand) => ({
@@ -447,6 +534,8 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
       chips: player.chips,
       betPlaced: player.betPlaced,
       netPoints: player.netPoints,
+      ready: player.ready,
+      ...(player.out ? { out: player.out } : {}),
     })),
     dealer: {
       cards: dealerCards,
@@ -454,7 +543,9 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
       holeCardHidden: hideHoleCard,
     },
     ...(currentPlayer ? { currentPlayerId: currentPlayer.id, currentHandIndex: state.currentHand } : {}),
-    ...(state.phase === 'COMPLETE' ? { outcome: 'Round complete' } : {}),
+    ...(state.phase === 'COMPLETE' ? { outcome: state.gameOver ? 'Game over' : 'Round complete' } : {}),
+    gameOver: state.gameOver ?? false,
+    ...(state.winnerId ? { winnerId: state.winnerId } : {}),
   };
 }
 

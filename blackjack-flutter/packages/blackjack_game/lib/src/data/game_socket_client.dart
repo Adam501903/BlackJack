@@ -83,21 +83,29 @@ class GameSocketClient {
     _emitControl('restart-game', revision);
   }
 
-  Future<void> leaveGame() async {
+  Future<void> leaveGame() =>
+      _request('leave-game', 'The server did not confirm leaving the table.');
+
+  /// Game over: Restart for the lobby owner, Ready for everyone else.
+  Future<void> rematch() =>
+      _request('rematch', 'The server did not accept the rematch.');
+
+  Future<void> _request(String event, String fallbackError) async {
     final socket = _socket;
     if (socket == null || !socket.connected) {
       throw StateError('The table is disconnected.');
     }
     final completer = Completer<void>();
     socket.emitWithAck(
-      'leave-game',
+      event,
       {'gameId': launch.gameId},
       ack: (dynamic response) {
         if (response is Map && response['success'] == true) {
           completer.complete();
         } else {
+          final message = response is Map ? response['message'] : null;
           completer.completeError(
-              StateError('The server did not confirm leaving the table.'));
+              StateError(message is String ? message : fallbackError));
         }
       },
     );

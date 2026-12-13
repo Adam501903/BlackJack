@@ -2,14 +2,19 @@ import 'package:blackjack_standalone/main.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('standalone launcher shows play-money disclaimer and join form',
+  testWidgets('standalone launcher shows lobby creation and discovery',
       (tester) async {
     await tester.pumpWidget(const BlackjackStandaloneApp());
 
-    expect(find.text('Create practice table'), findsOneWidget);
-    expect(find.text('Join existing table'), findsOneWidget);
+    expect(find.text('Create public lobby'), findsOneWidget);
+    expect(find.text('OPEN LOBBIES'), findsOneWidget);
+
+    await tester.tap(find.text('Private'));
+    await tester.pump();
+    expect(find.text('Create private lobby'), findsOneWidget);
+    expect(find.text('Your player ID'), findsOneWidget);
     expect(find.textContaining('ElBat7a does not encourage gambling'),
         findsOneWidget);
-    expect(find.textContaining('no cash or prizes'), findsOneWidget);
+    expect(find.textContaining('practice chips only'), findsOneWidget);
   });
 }

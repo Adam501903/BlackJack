@@ -70,4 +70,40 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('decodes busted players and the game winner', () {
+    final snapshot = GameSnapshot.fromJson({
+      'protocolVersion': 1,
+      'gameId': 'g-2',
+      'matchId': 13,
+      'practiceMode': true,
+      'revision': 9,
+      'phase': 'COMPLETE',
+      'serverTimeMs': 1000,
+      'players': [
+        for (final (id, out) in [('alice', 'busted'), ('bob', null)])
+          {
+            'id': id,
+            'name': id,
+            'hands': <Object>[],
+            'chips': out == null ? 1500 : 0,
+            'betPlaced': false,
+            'netPoints': 0,
+            if (out != null) 'out': out,
+            'ready': out == null,
+          },
+      ],
+      'dealer': {'cards': <Object>[], 'holeCardHidden': false},
+      'self': {'playerId': 'alice', 'legalActions': <String>[]},
+      'gameOver': true,
+      'winnerId': 'bob',
+    });
+
+    expect(snapshot.self?.out, 'busted');
+    expect(snapshot.players.last.out, isNull);
+    expect(snapshot.players.last.ready, isTrue);
+    expect(snapshot.self?.ready, isFalse);
+    expect(snapshot.gameOver, isTrue);
+    expect(snapshot.winnerId, 'bob');
+  });
 }

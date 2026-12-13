@@ -29,4 +29,18 @@ Implement `GameHost.getIdToken` with the host's Firebase ID token, `buildAvatar`
 
 The table takes visual direction from the dark El-Bat7a loading screen and its red accent, without copying its logo or fonts. Cards are rendered using the [`playing_cards`](https://github.com/bedardjo/playing_cards) Flutter package's default 52-card face and back design, with the backend rank/suit mapped into that package's card model. The dependency is licensed under Apache-2.0; its default card artwork is bundled by the package and attributed upstream to Wikimedia Commons. Felt and table layout remain native Flutter widgets. The game supports English and Arabic text direction within the screen, and keeps the practice-chip disclaimer visible in both locales.
 
-No card artwork is copied into this repository; Flutter loads the package's declared assets. Practice tables support repeated hands and reset to 1000 practice chips when fewer than 10 remain. Platform matches remain one hand per match. Spectating, real-money/platform currency, and rankings are not exposed.
+No card artwork is copied into this repository; Flutter loads the package's declared assets. Platform matches remain one hand per match. Spectating, real-money/platform currency, and rankings are not exposed.
+
+## Development lobby and game modes
+
+The lobby screens (`app/lib/lobby_flow.dart`) belong to the standalone shell only and are not part of the reusable package. They talk to the backend's development-only `/api/dev/lobbies` routes, which do not exist in production. ElBat7a must not use them. It launches the screen with its own lobby's match, as shown above.
+
+Games started from that dev lobby use elimination rules (see `blackjack-backend/docs/GAME_RULES.md`). The screen shows these states:
+
+- **Busted:** "Watch as spectator" or "Leave lobby".
+- **Between hands:** Continue marks the player ready, and the next hand waits for every active player.
+- **Game over:** a "The winner is …" popup with **Restart** (lobby owner) or **Ready** (others), plus **Leave table**.
+
+Restart/Ready only appear when the snapshot has an `ownerId`, which only dev-lobby games send. In an embedded ElBat7a game, the popup offers just **Leave table**, which calls the host's leave/return hooks. Platform rematches and elimination mode for platform matches are pending a maintainer decision (see `blackjack-backend/docs/INTEGRATION.md`).
+
+Single-player tables from the dev route `POST /api/dev/games` keep the older practice behavior: repeated hands, with a restart to 1,000 chips when fewer than 10 remain.

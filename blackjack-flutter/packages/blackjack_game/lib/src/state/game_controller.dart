@@ -83,6 +83,8 @@ class GameController extends ChangeNotifier {
     if (current == null ||
         !current.practiceMode ||
         current.phase != 'COMPLETE' ||
+        current.gameOver ||
+        (current.self?.ready ?? false) ||
         (current.self?.chips ?? 0) < 10) {
       return;
     }
@@ -103,6 +105,20 @@ class GameController extends ChangeNotifier {
     errorMessage = null;
     _client?.restartPractice(current.revision);
     _notify();
+  }
+
+  /// Restart (owner) or Ready (others), then back to the lobby's waiting room for the rematch.
+  Future<void> rematch() async {
+    errorMessage = null;
+    _notify();
+    try {
+      await _client?.rematch();
+    } catch (error) {
+      errorMessage = error is StateError ? error.message : '$error';
+      _notify();
+      return;
+    }
+    host.onReturnToLobby();
   }
 
   Future<void> leave() async {

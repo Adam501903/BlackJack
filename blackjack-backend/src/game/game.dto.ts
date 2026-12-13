@@ -70,6 +70,49 @@ export class DevLaunchDto {
   name!: string;
 }
 
+export class CreateLobbyDto {
+  @IsString()
+  @Length(1, 128)
+  @Matches(/^[A-Za-z0-9_-]{1,128}$/)
+  playerId!: string;
+
+  @IsString()
+  @Length(1, 48)
+  name!: string;
+
+  @Type(() => Number)
+  @IsInt()
+  @Min(2)
+  @Max(5)
+  maxPlayers!: number;
+
+  @IsOptional()
+  @IsBoolean()
+  isPrivate?: boolean;
+}
+
+export class JoinLobbyDto {
+  @IsString()
+  @Length(1, 128)
+  @Matches(/^[A-Za-z0-9_-]{1,128}$/)
+  playerId!: string;
+
+  @IsString()
+  @Length(1, 48)
+  name!: string;
+
+  @IsOptional()
+  @Matches(/^\d{4}$/)
+  passcode?: string;
+}
+
+export class LobbyPlayerDto {
+  @IsString()
+  @Length(1, 128)
+  @Matches(/^[A-Za-z0-9_-]{1,128}$/)
+  playerId!: string;
+}
+
 export class BetDto {
   @IsIn(['bet'])
   type!: 'bet';

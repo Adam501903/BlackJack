@@ -19,22 +19,22 @@ The game is a shared dealer table for 1–5 players. It implements single-deck A
    npm run start:dev
    ```
 
-2. In another backend terminal, initialize a local match with one to five players:
-
-   ```sh
-   npm run dev:launch -- --players=alice=Alice,bob=Bob
-   ```
-
-   Copy the printed `Game ID` if you want to join a shared table. Otherwise, use the standalone app's **Create practice table** button to play repeated one-player hands.
-
-3. Run the standalone Flutter shell from `blackjack-flutter/app/`:
+2. Run the standalone app from `blackjack-flutter/app/`:
 
    ```sh
    flutter pub get
    flutter run
    ```
 
-   Use `http://localhost:3010`. To join a shared table, enter its printed game ID and a matching player ID (`alice` or `bob`); open a separate app instance for each player. On a physical phone, replace `localhost` with the development machine's reachable LAN address.
+   Enter a custom player ID and name, then create a lobby. Open another app session, use a different ID, and join the lobby from the public lobby list. The lobby creator starts the game whenever they like, alone against the dealer or with up to the lobby size. Lobby discovery is limited to clients connected to the same backend process. The lobby is development-only and disabled in production; ElBat7a uses its own lobbies.
+
+   To initialize a fixed roster directly instead, run this from `blackjack-backend/` and share the printed game ID:
+
+   ```sh
+   npm run dev:launch -- --players=alice=Alice,bob=Bob
+   ```
+
+   The backend defaults to `http://localhost:3010`. On another device, use the development machine's LAN address for both app and backend URLs, and add the app's origin to `CORS_ORIGIN` in the backend `.env`.
 
 ## Verification
 

@@ -26,6 +26,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
   late final GameController _controller;
   bool _arabic = false;
   int _selectedBet = 100;
+  bool _spectating = false;
 
   static const _background = Color(0xFF090B0E);
   static const _surface = Color(0xFF11161B);
@@ -81,6 +82,22 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       'dealerTurn': 'Dealer turn',
       'error': 'Table connection',
       'round': 'PRACTICE TABLE',
+      'bustedOut':
+          'You are out of chips. Watch the rest of the game or leave the lobby.',
+      'gameOver': 'GAME OVER',
+      'outBusted': 'OUT',
+      'outLeft': 'LEFT',
+      'winnerIs': 'The winner is',
+      'winnerYou': 'you!',
+      'theDealer': 'the dealer',
+      'restartGame': 'RESTART',
+      'readyUp': 'READY',
+      'leaveTable': 'LEAVE TABLE',
+      'spectate': 'WATCH AS SPECTATOR',
+      'spectating': 'You are out of chips and watching the rest of the game.',
+      'leaveLobby': 'LEAVE LOBBY',
+      'readyWaiting': 'READY · WAITING FOR PLAYERS',
+      'ready': 'Ready',
     };
     const arabic = {
       'table': 'طاولة البلاك جاك',
@@ -109,6 +126,21 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       'dealerTurn': 'دور الموزّع',
       'error': 'اتصال الطاولة',
       'round': 'طاولة تدريبية',
+      'bustedOut': 'نفدت رقائقك. شاهد بقية اللعبة أو غادر الغرفة.',
+      'gameOver': 'انتهت اللعبة',
+      'outBusted': 'خارج',
+      'outLeft': 'غادر',
+      'winnerIs': 'الفائز هو',
+      'winnerYou': 'أنت!',
+      'theDealer': 'الموزّع',
+      'restartGame': 'إعادة اللعب',
+      'readyUp': 'جاهز',
+      'leaveTable': 'مغادرة الطاولة',
+      'spectate': 'المشاهدة كمتفرج',
+      'spectating': 'نفدت رقائقك وأنت تشاهد بقية اللعبة.',
+      'leaveLobby': 'مغادرة الغرفة',
+      'readyWaiting': 'جاهز · في انتظار اللاعبين',
+      'ready': 'جاهز',
     };
     return (_arabic ? arabic : english)[key] ?? key;
   }
@@ -135,6 +167,8 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
                   _disclaimer(),
                 ],
               ),
+              if (snapshot != null && snapshot.gameOver)
+                Positioned.fill(child: _gameOverPopup(snapshot)),
             ],
           ),
         ),
@@ -272,6 +306,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
 
   Widget _phasePill(GameSnapshot snapshot) {
     final label = switch (snapshot.phase) {
+      _ when snapshot.gameOver => _text('gameOver'),
       'BETTING' => _text('bet'),
       'PLAYING' when snapshot.currentPlayerId == widget.launch.viewerId =>
         _text('yourTurn'),
@@ -400,7 +435,12 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
                             fontWeight: FontWeight.w700),
                       ),
                     ),
-                    Text('${player.chips}',
+                    Text(
+                        switch (player.out) {
+                          'busted' => _text('outBusted'),
+                          'left' => _text('outLeft'),
+                          _ => '${player.chips}',
+                        },
                         style: const TextStyle(
                             color: _gold,
                             fontWeight: FontWeight.w700,
@@ -412,7 +452,9 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
                   child: player.hands.isEmpty
                       ? Center(
                           child: Text(
-                            player.betPlaced ? 'Ready' : '…',
+                            player.betPlaced || player.ready
+                                ? _text('ready')
+                                : '…',
                             style: const TextStyle(
                                 color: Colors.white38, fontSize: 12),
                           ),
@@ -477,6 +519,20 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     HandView? currentHand,
     bool isYourTurn,
   ) {
+    // The game-over popup covers the table and holds all the choices.
+    if (snapshot.gameOver) return const SizedBox.shrink();
+
+    if (self?.out == 'busted') {
+      return _spectating
+          ? _exitPanel(Icons.visibility_outlined, _text('spectating'))
+          : _exitPanel(
+              Icons.account_balance_wallet_outlined,
+              _text('bustedOut'),
+              primaryLabel: _text('spectate'),
+              onPrimary: () => setState(() => _spectating = true),
+            );
+    }
+
     if (snapshot.phase == 'BETTING') {
       final hasBet = self?.betPlaced ?? false;
       if (snapshot.practiceMode && (self?.chips ?? 0) < 10 && !hasBet) {
@@ -551,9 +607,14 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     }
 
     if (snapshot.phase == 'COMPLETE' && snapshot.practiceMode) {
+      final active = snapshot.players.where((player) => player.out == null);
+      final readyCount = active.where((player) => player.ready).length;
       return _practiceRoundPanel(
         self,
         canContinue: (self?.chips ?? 0) >= 10,
+        waiting: (self?.ready ?? false)
+            ? '${_text('readyWaiting')} $readyCount/${active.length}'
+            : null,
       );
     }
 
@@ -596,7 +657,147 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     );
   }
 
-  Widget _practiceRoundPanel(PlayerView? self, {required bool canContinue}) {
+  Widget _gameOverPopup(GameSnapshot snapshot) {
+    final winner = snapshot.players
+        .where((player) => player.id == snapshot.winnerId)
+        .firstOrNull;
+    final winnerName = winner == null
+        ? _text('theDealer')
+        : winner.id == widget.launch.viewerId
+            ? _text('winnerYou')
+            : winner.name;
+    final ownerId = snapshot.ownerId;
+    final isOwner = ownerId == widget.launch.viewerId;
+    Widget button(String label, VoidCallback onPressed, Color color) =>
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton(
+            onPressed: onPressed,
+            style: FilledButton.styleFrom(
+              backgroundColor: color,
+              padding: const EdgeInsets.symmetric(vertical: 14),
+            ),
+            child: Text(label,
+                style: const TextStyle(
+                    fontWeight: FontWeight.w800, letterSpacing: 1)),
+          ),
+        );
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.6),
+      child: Center(
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 340),
+          margin: const EdgeInsets.all(24),
+          padding: const EdgeInsets.all(22),
+          decoration: BoxDecoration(
+            color: const Color(0xFF141A1F),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: _gold.withValues(alpha: 0.35)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.emoji_events_rounded, color: _gold, size: 44),
+              const SizedBox(height: 10),
+              Text(_text('gameOver'),
+                  style: const TextStyle(
+                      color: _gold,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 1.5)),
+              const SizedBox(height: 8),
+              Text(
+                '${_text('winnerIs')} $winnerName',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800),
+              ),
+              if (_controller.errorMessage != null) ...[
+                const SizedBox(height: 10),
+                Text(_controller.errorMessage!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                        color: Color(0xFFFF8790), fontSize: 12)),
+              ],
+              const SizedBox(height: 18),
+              // Only lobby games can be replayed; the owner restarts the lobby, others ready up for it.
+              if (ownerId != null) ...[
+                button(_text(isOwner ? 'restartGame' : 'readyUp'),
+                    _controller.rematch, _red),
+                const SizedBox(height: 8),
+              ],
+              button(_text('leaveTable'), _controller.leave,
+                  const Color(0xFF273139)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Busted players: watch as a spectator, or leave.
+  Widget _exitPanel(IconData icon, String message,
+      {String? primaryLabel, VoidCallback? onPrimary}) {
+    final hasPrimary = primaryLabel != null;
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: _gold),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  message,
+                  style: const TextStyle(
+                      color: Colors.white70, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (hasPrimary) ...[
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: onPrimary,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _red,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+                child: Text(
+                  primaryLabel,
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w800, letterSpacing: 1),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              onPressed: _controller.leave,
+              style: FilledButton.styleFrom(
+                backgroundColor: hasPrimary ? const Color(0xFF273139) : _red,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: Text(
+                _text('leaveLobby'),
+                style: const TextStyle(
+                    fontWeight: FontWeight.w800, letterSpacing: 1),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _practiceRoundPanel(PlayerView? self,
+      {required bool canContinue, String? waiting}) {
     final netPoints = self?.netPoints ?? 0;
     return _panel(
       child: Column(
@@ -636,15 +837,17 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
           SizedBox(
             width: double.infinity,
             child: FilledButton(
-              onPressed: canContinue
-                  ? _controller.continuePractice
-                  : _controller.restartPractice,
+              onPressed: waiting != null
+                  ? null
+                  : canContinue
+                      ? _controller.continuePractice
+                      : _controller.restartPractice,
               style: FilledButton.styleFrom(
                 backgroundColor: _red,
                 padding: const EdgeInsets.symmetric(vertical: 14),
               ),
               child: Text(
-                canContinue ? _text('continue') : _text('restart'),
+                waiting ?? (canContinue ? _text('continue') : _text('restart')),
                 style: const TextStyle(
                   fontWeight: FontWeight.w800,
                   letterSpacing: 1,

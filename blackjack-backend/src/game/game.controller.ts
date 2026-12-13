@@ -3,7 +3,16 @@ import { randomInt } from 'node:crypto';
 import { Request } from 'express';
 import { InternalAuthGuard } from '../auth/internal-auth.guard';
 import { PlayerAuthGuard } from '../auth/player-auth.guard';
-import { AbandonDto, ActionDto, DevLaunchDto, InitializeGameDto, PlaceBetDto } from './game.dto';
+import {
+  AbandonDto,
+  ActionDto,
+  CreateLobbyDto,
+  DevLaunchDto,
+  InitializeGameDto,
+  JoinLobbyDto,
+  PlaceBetDto,
+  LobbyPlayerDto,
+} from './game.dto';
 import { GameService } from './game.service';
 
 interface AuthenticatedRequest extends Request {
@@ -72,14 +81,54 @@ export class DevGameController {
 
   @Post('games')
   createDevelopmentGame(@Body() body: DevLaunchDto) {
-    if (process.env.NODE_ENV === 'production' || process.env.DEV_AUTH_ENABLED !== 'true') {
-      throw new ForbiddenException('Development game creation is disabled');
-    }
+    this.ensureDevelopmentEnabled();
     return this.games.initialize({
       matchId: Date.now() * 1000 + randomInt(1000),
       players: [{ id: body.playerId, name: body.name }],
       allowSpectating: false,
       gameConfig: {},
     }, true);
+  }
+
+  @Get('lobbies')
+  listDevelopmentLobbies() {
+    this.ensureDevelopmentEnabled();
+    return this.games.listLobbies();
+  }
+
+  @Post('lobbies')
+  createDevelopmentLobby(@Body() body: CreateLobbyDto) {
+    this.ensureDevelopmentEnabled();
+    return this.games.createLobby(body.playerId, body.name, body.maxPlayers, body.isPrivate);
+  }
+
+  @Get('lobbies/:lobbyId')
+  getDevelopmentLobby(@Param('lobbyId') lobbyId: string) {
+    this.ensureDevelopmentEnabled();
+    return this.games.getLobby(lobbyId);
+  }
+
+  @Post('lobbies/:lobbyId/join')
+  joinDevelopmentLobby(@Param('lobbyId') lobbyId: string, @Body() body: JoinLobbyDto) {
+    this.ensureDevelopmentEnabled();
+    return this.games.joinLobby(lobbyId, body.playerId, body.name, body.passcode);
+  }
+
+  @Post('lobbies/:lobbyId/start')
+  startDevelopmentLobby(@Param('lobbyId') lobbyId: string, @Body() body: LobbyPlayerDto) {
+    this.ensureDevelopmentEnabled();
+    return this.games.startLobby(lobbyId, body.playerId);
+  }
+
+  @Post('lobbies/:lobbyId/leave')
+  leaveDevelopmentLobby(@Param('lobbyId') lobbyId: string, @Body() body: LobbyPlayerDto) {
+    this.ensureDevelopmentEnabled();
+    return this.games.leaveLobby(lobbyId, body.playerId);
+  }
+
+  private ensureDevelopmentEnabled() {
+    if (process.env.NODE_ENV === 'production' || process.env.DEV_AUTH_ENABLED !== 'true') {
+      throw new ForbiddenException('Development lobby and game creation is disabled');
+    }
   }
 }

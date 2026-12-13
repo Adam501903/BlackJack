@@ -12,13 +12,17 @@ npm ci
 npm run start:dev
 ```
 
-In another terminal, with `.env` loaded by the process (Nest reads `.env` via `dotenv/config`):
+Open the standalone app at `blackjack-flutter/app/` in a browser. Enter a player ID and name, create a public lobby, then use a second browser session to refresh the lobby list and join with a different player ID. The lobby creator can start alone against the dealer or with up to the lobby size.
+
+Lobbies are visible only to clients connected to this backend process. They are held in memory and disappear when the backend restarts. They are intended for local development only and are disabled in production.
+
+To create a fixed-roster game from the command line instead, run in another terminal:
 
 ```sh
 npm run dev:launch -- --players=alice=Alice,bob=Bob
 ```
 
-The launcher prints the backend game ID. In the standalone Flutter shell, click **Create practice table** to start a one-player hand, or enter a game ID from the trusted launcher to join a shared table. For local-only authentication, `DEV_AUTH_ENABLED=true` accepts `dev:<player-id>`; this mode cannot start in production. To use Firebase locally, set `DEV_AUTH_ENABLED=false`, configure `FIREBASE_PROJECT_ID` and Application Default Credentials, and provide real Firebase ID tokens from the host.
+The launcher prints a backend game ID for the direct-join development flow. For local-only authentication, `DEV_AUTH_ENABLED=true` accepts `dev:<player-id>`; this mode cannot start in production. To use Firebase locally, set `DEV_AUTH_ENABLED=false`, configure `FIREBASE_PROJECT_ID` and Application Default Credentials, and provide real Firebase ID tokens from the host.
 
 ```sh
 npm test

@@ -7,6 +7,7 @@ import {
   createShuffledDeck,
   continuePracticeRound,
   handValue,
+  leaveGame,
   legalActions,
   placeBet,
   projectForPlayer,
@@ -171,4 +172,88 @@ describe('Blackjack rules', () => {
     placeBet(game, 'alice', 100);
     assert.throws(() => act(game, 'nobody', 'hit'), /ILLEGAL_ACTION/);
   });
+
+  // Deal order: a, a, b, b, c, c, dealer, dealer. a and b lose with 16, c wins with 19 against the dealer's 18.
+  const table = () => createGame({
+    gameId: 'table',
+    matchId: 2,
+    players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }],
+    practiceMode: true,
+    elimination: true,
+    deck: drawDeck(card('10'), card('6'), card('10'), card('6'), card('10'), card('9'), card('10'), card('8')),
+  });
+
+  it('busts out broke players who then spectate while the rest keep playing', () => {
+    const game = table();
+    game.players[0].chips = 10;
+    for (const [id, bet] of [['a', 10], ['b', 100], ['c', 100]] as const) placeBet(game, id, bet);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    assert.equal(game.phase, 'COMPLETE');
+    assert.equal(game.players[0].out, 'busted');
+    assert.equal(game.gameOver, undefined);
+    assert.throws(() => continuePracticeRound(game, 'a'), /ELIMINATED/);
+    assert.throws(() => restartPractice(game, 'a'), /ELIMINATED/);
+
+    continuePracticeRound(game, 'b');
+    assert.equal(game.phase, 'COMPLETE', 'waits until every active player is ready');
+    assert.equal(projectForPlayer(game, 'c').players[1].ready, true);
+    continuePracticeRound(game, 'c');
+    assert.equal(game.phase, 'BETTING', 'the busted player is not waited for');
+    assert.equal(game.players[1].ready, false);
+    assert.throws(() => placeBet(game, 'a', 10), /ELIMINATED/);
+    // The next hand reshuffles; fix the deck so a dealer blackjack can't end it instantly. Deal order: b, b, c, c, dealer, dealer.
+    game.deck = drawDeck(card('10'), card('6'), card('10'), card('9'), card('10'), card('8'));
+    placeBet(game, 'b', 10);
+    placeBet(game, 'c', 10);
+    assert.equal(game.phase, 'PLAYING');
+    assert.equal(game.players[0].hands.length, 0);
+    const spectatorView = projectForPlayer(game, 'a');
+    assert.equal(spectatorView.players[0].out, 'busted');
+    assert.deepEqual(spectatorView.self.legalActions, []);
+  });
+
+  it('ends the game when all but one player are busted', () => {
+    const game = table();
+    game.players[0].chips = 10;
+    game.players[1].chips = 10;
+    for (const [id, bet] of [['a', 10], ['b', 10], ['c', 100]] as const) placeBet(game, id, bet);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    assert.equal(game.gameOver, true);
+    assert.equal(game.winnerId, 'c');
+    assert.equal(projectForPlayer(game, 'c').outcome, 'Game over');
+    assert.throws(() => continuePracticeRound(game, 'c'), /GAME_OVER/);
+  });
+
+  it('lets a player leave mid-turn without ending the table, and ends it when one remains', () => {
+    const game = table();
+    for (const id of ['a', 'b', 'c']) placeBet(game, id, 100);
+    assert.equal(projectForPlayer(game, 'a').currentPlayerId, 'a');
+    leaveGame(game, 'a');
+    assert.equal(game.players[0].out, 'left');
+    assert.deepEqual(projectForPlayer(game, 'b').players.map((player) => player.id), ['b', 'c'], 'the leaver is removed from the table');
+    assert.equal(projectForPlayer(game, 'b').currentPlayerId, 'b');
+
+    act(game, 'b', 'stand');
+    act(game, 'c', 'stand');
+    continuePracticeRound(game, 'b');
+    assert.equal(game.phase, 'COMPLETE');
+    continuePracticeRound(game, 'c');
+    placeBet(game, 'b', 100);
+    leaveGame(game, 'c');
+    assert.equal(game.gameOver, true);
+    assert.equal(game.winnerId, 'b');
+    assert.equal(game.players[1].betPlaced, false, 'the winner\'s pending bet is refunded');
+  });
+
+  it('starts the next hand when the only unready player leaves', () => {
+    const game = table();
+    for (const id of ['a', 'b', 'c']) placeBet(game, id, 100);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    continuePracticeRound(game, 'a');
+    continuePracticeRound(game, 'b');
+    assert.equal(game.phase, 'COMPLETE');
+    leaveGame(game, 'c');
+    assert.equal(game.phase, 'BETTING');
+  });
 });
+

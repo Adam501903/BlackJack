@@ -11,7 +11,7 @@ game:
   player_counts: [1, 2, 3, 4, 5]
   teams: false
   score_direction: higher
-  rounds_per_match: one_deal
+  rounds_per_match: one_deal (platform matches); elimination multi-hand mode exists only in the development lobby
   config_schema: none
   config_defaults: {}
 capabilities:
@@ -52,7 +52,7 @@ flutter:
   orientation: responsive portrait and landscape
   locales: [en, ar]
   host_adapter: docs/INTEGRATION.md in blackjack-flutter
-  asset_manifest: none; table and cards use Flutter primitives
+  asset_manifest: none in this repository; card faces/backs come from the playing_cards package's declared assets (Apache-2.0)
   dependency_setup: packages/blackjack_game/pubspec.yaml and app/pubspec.yaml
 verification:
   test_report: npm test; flutter test and flutter analyze in package and app
@@ -62,9 +62,30 @@ verification:
     - game type ID and production URLs await maintainer assignment
     - no database recovery, ranked results, or platform currency
     - spectator roster integration and platform lobby bot support are disabled
-    - no turn deadline or AFK policy is enabled
+    - no turn deadline, disconnect grace or AFK policy is enabled; a closed tab can stall a table
+    - no platform lifecycle callbacks (heartbeat, results, match finish, session end, player exit)
+    - elimination mode, ready-up and rematch exist only in the development lobby
+    - no rate limiting (including on the development lobby's 4-digit passcodes)
     - web was built and tested; native platform builds need verification
 ```
+
+## Development lobby (not a platform feature)
+
+The backend includes a small lobby service so the standalone app can be tested with several players. It is **development-only**:
+
+- Its routes are all under `/api/dev/lobbies` and refuse every request unless `NODE_ENV` is not `production` **and** `DEV_AUTH_ENABLED=true`. In a production deployment the lobby does not exist.
+- ElBat7a must **not** call these routes or depend on them. ElBat7a owns lobbies, matchmaking, rematches and lobby ownership, and launches games only through the signed `POST /api/games/initialize`. Exposing this lobby to the platform would create the second lobby system the integration guide forbids.
+- It is in-memory and visible only to clients of the same backend process.
+
+What it adds, and what that means for integration:
+
+| Feature | Owner | Status for ElBat7a |
+|---|---|---|
+| Lobby create/join/leave, public/private with 4-digit passcode, ownership passing to the next joiner | Platform | Dev-only stand-in. The platform keeps using its own lobby. |
+| Elimination rules: busting out, spectating, winner when one player is left, solo vs dealer, Continue = ready | Game rules | Only for games started from the dev lobby. To offer it on ElBat7a, it would become a `gameConfig` option on `initialize` (e.g. `{ "mode": "elimination" }`). Not implemented: `initialize` rejects any `gameConfig` today. |
+| Game-over popup with Restart (owner) / Ready (others) | Platform lobby | Uses the dev lobby through the `rematch` socket event. In an embedded host, snapshots carry no `ownerId`, so the popup shows only **Leave table**. A platform rematch would go through a `GameHost` callback handled by ElBat7a's lobby. Not implemented. |
+
+**Open question for the maintainer:** should elimination mode with multiple hands be a supported `gameConfig` option, or should platform matches stay one hand each? The answer decides whether the last two rows need work.
 
 ## Required platform work before release
 

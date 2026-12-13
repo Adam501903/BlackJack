@@ -43,6 +43,8 @@ class PlayerView {
     required this.chips,
     required this.betPlaced,
     required this.netPoints,
+    this.ready = false,
+    this.out,
   });
 
   final String id;
@@ -51,6 +53,10 @@ class PlayerView {
   final int chips;
   final bool betPlaced;
   final int netPoints;
+  final bool ready;
+
+  /// 'busted' or 'left' once the player is out of a multiplayer game.
+  final String? out;
 
   factory PlayerView.fromJson(Map<String, Object?> json) => PlayerView(
         id: _string(json['id']),
@@ -61,6 +67,8 @@ class PlayerView {
         chips: _int(json['chips']),
         betPlaced: _bool(json['betPlaced']),
         netPoints: _int(json['netPoints']),
+        ready: json['ready'] == true,
+        out: json['out'] as String?,
       );
 }
 
@@ -102,6 +110,9 @@ class GameSnapshot {
     this.currentPlayerId,
     this.currentHandIndex,
     this.outcome,
+    this.gameOver = false,
+    this.winnerId,
+    this.ownerId,
   });
 
   final String gameId;
@@ -117,6 +128,11 @@ class GameSnapshot {
   final String? currentPlayerId;
   final int? currentHandIndex;
   final String? outcome;
+  final bool gameOver;
+  final String? winnerId;
+
+  /// The lobby owner, for games started from a lobby; null otherwise.
+  final String? ownerId;
 
   PlayerView? get self =>
       players.where((player) => player.id == selfPlayerId).firstOrNull;
@@ -152,6 +168,9 @@ class GameSnapshot {
           ? null
           : _int(json['currentHandIndex']),
       outcome: json['outcome'] as String?,
+      gameOver: json['gameOver'] == true,
+      winnerId: json['winnerId'] as String?,
+      ownerId: json['ownerId'] as String?,
     );
   }
 }

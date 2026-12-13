@@ -66,7 +66,14 @@ export class GameGateway implements OnGatewayInit {
     if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
       throw new BadRequestException('Leave request is invalid');
     }
-    const result = this.games.abandon(gameId, playerId, 'ABANDON');
+    const result = this.games.leave(gameId, playerId);
+    const cancelled = result.data.outcome !== 'left';
+    if (!cancelled) {
+      // Kicked from the table: this socket gets no further updates for the game.
+      void client.leave(`game:${gameId}`);
+      client.data.joinedGameId = undefined;
+      client.emit('player-exited', { playerId, reason: 'ABANDON' });
+    }
     for (const [socketId, socket] of this.server.sockets.sockets) {
       if (!socket.rooms.has(`game:${gameId}`)) continue;
       const member = socket as ClientSocket;
@@ -74,8 +81,10 @@ export class GameGateway implements OnGatewayInit {
         try {
           const snapshot = this.games.stateForPlayer(gameId, member.data.playerId);
           member.emit('game-state-sync', snapshot);
-          member.emit('game-ended', snapshot);
-          member.emit('redirect-to-lobby', { gameId, reason: 'ABANDON' });
+          if (cancelled) {
+            member.emit('game-ended', snapshot);
+            member.emit('redirect-to-lobby', { gameId, reason: 'ABANDON' });
+          }
         } catch {
           member.emit('error', { code: 'FORBIDDEN', message: 'Game view is unavailable' });
         }
@@ -83,6 +92,21 @@ export class GameGateway implements OnGatewayInit {
       if (socketId === client.id) member.emit('player-exited', { playerId, reason: 'ABANDON' });
     }
     return result;
+  }
+
+  @SubscribeMessage('rematch')
+  rematch(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
+    const playerId = this.requirePlayer(client);
+    const gameId = this.requireGame(client);
+    if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
+      throw new BadRequestException('Rematch request is invalid');
+    }
+    try {
+      return { success: true, lobby: this.games.rematch(gameId, playerId) };
+    } catch (error) {
+      // Ack the failure so the popup can show why (e.g. lobby closed, rematch already started).
+      return { success: false, message: error instanceof Error ? error.message : 'Rematch failed' };
+    }
   }
 
   @SubscribeMessage('place-bet')
