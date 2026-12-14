@@ -296,6 +296,14 @@ describe('HTTP and Socket.IO integration', () => {
     const { data } = await initialized.json() as { data: { gameId: string } };
 
     const latest = new Map<string, Snapshot>();
+    // Each client's snapshots arrive on its own connection, so the newest across both is the authoritative state.
+    const newest = () => [...latest.values()].reduce((best, snapshot) => (snapshot.revision > best.revision ? snapshot : best));
+    const settled = async (check: () => boolean, what: string) => {
+      for (let waited = 0; !check(); waited += 10) {
+        if (waited > 4000) throw new Error(`Timed out waiting for ${what}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
     const ended = new Set<string>();
     const connect = async (id: string, event: 'join-game' | 'reconnect-game') => {
       const socket = io(origin, { transports: ['websocket'], auth: { token: `dev:${id}` }, forceNew: true });
@@ -322,15 +330,17 @@ describe('HTTP and Socket.IO integration', () => {
 
       await bob.emitWithAck('place-bet', { amount: 100, actionId: 'e2e_bet_bob01', expectedRevision: 0 });
       for (let turn = 0; turn < 20; turn += 1) {
-        const state = latest.get('e2e-alice')!;
+        const state = newest();
         if (state.phase !== 'PLAYING') break;
         const reply = await sockets()[state.currentPlayerId!].emitWithAck('game-action', {
           type: 'stand', actionId: `e2e_stand_${state.revision}`, expectedRevision: state.revision,
-        }) as { success: boolean };
+        }) as { success: boolean; revision: number };
         assert.equal(reply.success, true);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        // The actor's own snapshot comes before its ack; wait until it is in, whatever the network speed.
+        await settled(() => newest().revision >= reply.revision, 'the move to be broadcast');
       }
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await settled(() => latest.get('e2e-alice')!.revision === latest.get('e2e-bob')!.revision
+        && latest.get('e2e-alice')!.phase === 'COMPLETE' && ended.size === 2, 'both clients to see the end');
       const [aliceView, bobView] = [latest.get('e2e-alice')!, latest.get('e2e-bob')!];
       assert.equal(aliceView.phase, 'COMPLETE');
       assert.equal(bobView.revision, aliceView.revision, 'both clients end on the same authoritative revision');

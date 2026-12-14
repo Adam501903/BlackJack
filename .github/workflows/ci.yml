@@ -9,14 +9,16 @@ jobs:
     name: Backend (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     strategy:
+      # Run both Node versions to the end, so one failure doesn't hide whether the other passes.
+      fail-fast: false
       matrix:
         node: [22, 26]
     defaults:
       run:
         working-directory: blackjack-backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -31,7 +33,7 @@ jobs:
     name: Flutter
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: 3.50.3

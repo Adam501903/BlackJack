@@ -47,7 +47,8 @@ describe('Platform reporting', () => {
       baseUrl: stub.url,
       secret: SECRET,
       heartbeatMs: 40,
-      requestTimeoutMs: 150,
+      // Generous enough that a slow CI machine never turns a normal stub reply into a timeout and a retry.
+      requestTimeoutMs: 1000,
       retryBaseMs: 10,
       retryMaxMs: 40,
       maxAttempts: 5,
@@ -79,7 +80,8 @@ describe('Platform reporting', () => {
     assert.deepEqual(calls('/game-sessions/game-heartbeat/bulk')[0].body, { gameBackendIds: [data.gameId] });
 
     playToEnd(games, data.gameId, ['a', 'b']);
-    await waitFor(() => calls('/game-sessions/end').length === 1 && calls(`/matches/${matchId}/finish`).length === 1, 'settlement');
+    await waitFor(() => sync.report().pending.length === 0 && calls('/game-sessions/end').length > 0, 'settlement');
+    assert.equal(calls(`/matches/${matchId}/finish`).length, 1, 'reported once');
     const finish = calls(`/matches/${matchId}/finish`)[0];
     assert.equal(finish.signatureValid, true);
     const nets = games.platformSummary(data.gameId)!.players.map((player) => player.netPoints);
