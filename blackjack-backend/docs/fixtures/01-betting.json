@@ -1,0 +1,41 @@
+{
+  "protocolVersion": 1,
+  "gameId": "opaque-backend-instance-id",
+  "matchId": 123,
+  "practiceMode": false,
+  "revision": 0,
+  "phase": "BETTING",
+  "serverTimeMs": 1797120000000,
+  "players": [
+    {
+      "id": "firebase-uid-alice",
+      "name": "Alice",
+      "hands": [],
+      "chips": 1000,
+      "betPlaced": false,
+      "netPoints": 0,
+      "roundNet": 0,
+      "ready": false
+    },
+    {
+      "id": "firebase-uid-bob",
+      "name": "Bob",
+      "hands": [],
+      "chips": 1000,
+      "betPlaced": false,
+      "netPoints": 0,
+      "roundNet": 0,
+      "ready": false
+    }
+  ],
+  "dealer": {
+    "cards": [],
+    "holeCardHidden": true
+  },
+  "turnDeadlineMs": 1797120060000,
+  "self": {
+    "playerId": "firebase-uid-alice",
+    "legalActions": []
+  },
+  "gameOver": false
+}

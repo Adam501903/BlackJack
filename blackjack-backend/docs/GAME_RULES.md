@@ -10,11 +10,11 @@
 - **Natural Blackjack:** only an unsplit first two-card 21. Pays 3:2 (bets are even so payout is integral); a natural pushes against dealer natural.
 - **Bust and comparisons:** a player bust loses that hand; otherwise compare against the dealer. Dealer bust pays every non-busted hand. Equal totals push.
 - **Information:** other players' hands are face-up; the dealer hole card, total, and softness are hidden until all player decisions finish. The full deck and remaining order are never projected.
-- **Timing:** no turn timeout, disconnect grace or AFK policy is enabled yet. A player who disconnects without leaving keeps their seat, and the table waits for them. Reconnect is snapshot-based while the in-memory instance exists.
+- **Timing:** a player who is due to act (bet, play their hand, or press Continue between hands in a lobby game) has `turnTimeoutSeconds` to do it, default 30. ElBat7a can set 10–300 per match in `initialize`. A new game's first deadline gets 30 s extra so players can load the table. On timeout, a lobby (elimination) game kicks the idle player as if they had left. A one-deal match instead places the minimum bet or stands for them, because a leave there cancels the match for everyone. A dropped connection alone changes nothing: the player keeps their seat and can rejoin, and only the timeout removes them. Reconnect is snapshot-based while the in-memory instance exists.
 - **Match length:** depends on the game mode (see below). A platform match is one deal. A development-lobby table is a multi-hand elimination game.
-- **Results:** practice chips only; no ElBat7a rating, currency, reward, or ranked result callback is sent by this prototype. Net points are final chips minus the starting 1,000.
+- **Results:** practice chips only; no ElBat7a rating, currency or reward. Net points are final chips minus the starting 1,000. A platform match reports its finish to ElBat7a as win (net above 0), lose (below 0) or draw (0), with the net as score and placement by net, so equal nets share a place. No stats are submitted.
 - **Abandonment:** in a platform match, cancels the unfinished hand and returns each locked wager; the platform should treat this as an exit/cancel, not a played result. In an elimination table, the leaver is kicked and the rest keep playing (see below).
-- **Configuration:** no configurable rule variants are accepted; non-empty `gameConfig` is rejected. Spectator access is disabled until the host supplies an authorized spectator roster.
+- **Configuration:** the only accepted `gameConfig` key is `turnTimeoutSeconds` (integer, 10–300, default 30). Any other key is rejected; there are no rule variants. Spectator access is disabled until the host supplies an authorized spectator roster.
 - **Bots:** the dealer is authoritative server logic. No simulated player seats or privileged player bots are supported.
 
 ## Game modes

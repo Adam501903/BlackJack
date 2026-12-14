@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { describe, it, mock } from 'node:test';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import { RateLimiter } from '../src/common/rate-limiter';
 import { Card, GameState } from '../src/domain/blackjack';
-import { GameService } from '../src/game/game.service';
+import { GameService, KickedPlayer } from '../src/game/game.service';
 
 const card = (rank: Card['rank']): Card => ({ rank, suit: 'spades' });
 
@@ -241,6 +242,78 @@ describe('GameService', () => {
     assert.equal(reopened.ownerId, 'second');
     assert.equal(reopened.status, 'WAITING');
     assert.deepEqual(reopened.players.map((player) => player.id), ['second']);
+  });
+
+  it('lets the platform set turnTimeoutSeconds and rejects anything else in gameConfig', () => {
+    const service = new GameService();
+    const games = (service as unknown as { games: Map<string, GameState> }).games;
+    const custom = service.initialize({ matchId: 501, players: [{ id: 'a', name: 'A' }], gameConfig: { turnTimeoutSeconds: 45 } });
+    assert.equal(games.get(custom.data.gameId)!.turnTimeoutMs, 45_000);
+    const standard = service.initialize({ matchId: 502, players: [{ id: 'a', name: 'A' }] });
+    assert.equal(games.get(standard.data.gameId)!.turnTimeoutMs, 30_000);
+    assert.throws(() => service.initialize({ matchId: 503, players: [{ id: 'a', name: 'A' }], gameConfig: { turnTimeoutSeconds: 5 } }), BadRequestException);
+    assert.throws(() => service.initialize({ matchId: 504, players: [{ id: 'a', name: 'A' }], gameConfig: { turnTimeoutSeconds: 30.5 } }), BadRequestException);
+    assert.throws(() => service.initialize({ matchId: 505, players: [{ id: 'a', name: 'A' }], gameConfig: { mode: 'x' } }), ConflictException);
+    assert.throws(
+      () => service.initialize({ matchId: 501, players: [{ id: 'a', name: 'A' }], gameConfig: { turnTimeoutSeconds: 60 } }),
+      ConflictException,
+      'same match with a different timeout is a conflicting initialization',
+    );
+  });
+
+  it('kicks an idle lobby player when the AFK timer fires and tells the listener', () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const service = new GameService();
+      const changes: KickedPlayer[][] = [];
+      service.onGameChanged((_gameId, kicked) => changes.push(kicked));
+      const lobby = service.createLobby('host', 'Host', 3);
+      service.joinLobby(lobby.id, 'second', 'Second');
+      service.joinLobby(lobby.id, 'idle', 'Idle');
+      const gameId = service.startLobby(lobby.id, 'host').gameId!;
+      service.submitBet(gameId, 'host', 100, 'bet_host_0001', 0);
+      service.submitBet(gameId, 'second', 100, 'bet_second_01', 0);
+
+      mock.timers.tick(59_000);
+      assert.equal(service.stateForPlayer(gameId, 'host').phase, 'BETTING', 'first deadline includes the 30 s connect grace');
+      mock.timers.tick(1_100);
+      assert.deepEqual(changes.at(-1), [{ playerId: 'idle', reason: 'AFK_KICK' }]);
+      assert.throws(() => service.stateForPlayer(gameId, 'idle'), ForbiddenException);
+      assert.deepEqual(service.getLobby(lobby.id).players.map((player) => player.id), ['host', 'second']);
+      const state = service.stateForPlayer(gameId, 'host');
+      assert.notEqual(state.phase, 'BETTING', 'the hand dealt without the idle player');
+      if (state.phase === 'PLAYING') assert.equal(state.turnDeadlineMs, Date.now() + 30_000);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('locks a private lobby against passcode guessing after 5 wrong codes in a minute', () => {
+    mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    try {
+      const service = new GameService();
+      const lobby = service.createLobby('host', 'Host', 3, true);
+      const wrong = lobby.passcode === '0000' ? '0001' : '0000';
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        assert.throws(() => service.joinLobby(lobby.id, `guesser${attempt}`, 'G', wrong), ForbiddenException);
+      }
+      // Locked: even the right code is refused, and changing player IDs doesn't help.
+      assert.throws(() => service.joinLobby(lobby.id, 'friend', 'Friend', lobby.passcode), (error: unknown) =>
+        error instanceof HttpException && error.getStatus() === 429);
+      mock.timers.tick(60_001);
+      assert.equal(service.joinLobby(lobby.id, 'friend', 'Friend', lobby.passcode).players.length, 2);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('rate limiter allows up to the limit per window and per key', () => {
+    const limiter = new RateLimiter(2, 1_000);
+    assert.equal(limiter.allow('a', 0), true);
+    assert.equal(limiter.allow('a', 10), true);
+    assert.equal(limiter.allow('a', 20), false);
+    assert.equal(limiter.allow('b', 20), true, 'keys are independent');
+    assert.equal(limiter.allow('a', 1_001), true, 'the oldest hit left the window');
   });
 });
 

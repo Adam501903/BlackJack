@@ -97,6 +97,8 @@ void main() {
       'self': {'playerId': 'alice', 'legalActions': <String>[]},
       'gameOver': true,
       'winnerId': 'bob',
+      'turnDeadlineMs': 31000,
+      'offlinePlayerIds': ['bob'],
     });
 
     expect(snapshot.self?.out, 'busted');
@@ -105,5 +107,7 @@ void main() {
     expect(snapshot.self?.ready, isFalse);
     expect(snapshot.gameOver, isTrue);
     expect(snapshot.winnerId, 'bob');
+    expect(snapshot.turnDeadlineMs, 31000);
+    expect(snapshot.offlinePlayerIds, ['bob']);
   });
 }

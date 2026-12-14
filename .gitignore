@@ -1,6 +1,7 @@
 # Node/Nest backend
 blackjack-backend/node_modules/
 blackjack-backend/dist/
+blackjack-backend/dist-test/
 blackjack-backend/.env
 blackjack-backend/coverage/
 

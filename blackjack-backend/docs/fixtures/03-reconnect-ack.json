@@ -1,0 +1,89 @@
+{
+  "protocolVersion": 1,
+  "gameId": "opaque-backend-instance-id",
+  "matchId": 123,
+  "practiceMode": false,
+  "revision": 2,
+  "phase": "PLAYING",
+  "serverTimeMs": 1797120003000,
+  "players": [
+    {
+      "id": "firebase-uid-alice",
+      "name": "Alice",
+      "hands": [
+        {
+          "cards": [
+            {
+              "rank": "10",
+              "suit": "hearts"
+            },
+            {
+              "rank": "6",
+              "suit": "clubs"
+            }
+          ],
+          "total": 16,
+          "soft": false,
+          "wager": 100,
+          "stood": false,
+          "doubled": false,
+          "split": false
+        }
+      ],
+      "chips": 900,
+      "betPlaced": true,
+      "netPoints": 0,
+      "roundNet": -100,
+      "ready": false
+    },
+    {
+      "id": "firebase-uid-bob",
+      "name": "Bob",
+      "hands": [
+        {
+          "cards": [
+            {
+              "rank": "10",
+              "suit": "spades"
+            },
+            {
+              "rank": "9",
+              "suit": "diamonds"
+            }
+          ],
+          "total": 19,
+          "soft": false,
+          "wager": 50,
+          "stood": false,
+          "doubled": false,
+          "split": false
+        }
+      ],
+      "chips": 950,
+      "betPlaced": true,
+      "netPoints": 0,
+      "roundNet": -50,
+      "ready": false
+    }
+  ],
+  "dealer": {
+    "cards": [
+      {
+        "rank": "K",
+        "suit": "clubs"
+      }
+    ],
+    "holeCardHidden": true
+  },
+  "currentPlayerId": "firebase-uid-alice",
+  "currentHandIndex": 0,
+  "turnDeadlineMs": 1797120032000,
+  "self": {
+    "playerId": "firebase-uid-bob",
+    "legalActions": []
+  },
+  "gameOver": false,
+  "offlinePlayerIds": [
+    "firebase-uid-alice"
+  ]
+}

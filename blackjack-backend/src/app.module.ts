@@ -5,9 +5,10 @@ import { PlayerAuthGuard } from './auth/player-auth.guard';
 import { DevGameController, GameController } from './game/game.controller';
 import { GameGateway } from './game/game.gateway';
 import { GameService } from './game/game.service';
+import { PlatformSyncService } from './platform/platform-sync.service';
 
 @Module({
   controllers: [GameController, DevGameController],
-  providers: [AuthService, InternalAuthGuard, PlayerAuthGuard, GameGateway, GameService],
+  providers: [AuthService, InternalAuthGuard, PlayerAuthGuard, GameGateway, GameService, PlatformSyncService],
 })
 export class AppModule {}

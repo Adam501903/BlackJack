@@ -2,8 +2,12 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   NotFoundException,
+  BeforeApplicationShutdown,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import {
@@ -11,13 +15,18 @@ import {
   act,
   continuePracticeRound,
   createGame,
+  DEFAULT_TURN_TIMEOUT_MS,
+  expireTurn,
+  FIRST_CONNECT_GRACE_MS,
   GameState,
   leaveGame,
+  refreshDeadline,
   placeBet,
   projectForPlayer,
   projectForSpectator,
   restartPractice,
 } from '../domain/blackjack';
+import { RateLimiter } from '../common/rate-limiter';
 import { InitializeGameDto } from './game.dto';
 
 interface Lobby {
@@ -34,12 +43,37 @@ interface Lobby {
   ready: string[];
 }
 
+/** A player removed from a table by the server: their own Leave table, or the AFK timeout. */
+export interface KickedPlayer {
+  playerId: string;
+  reason: 'ABANDON' | 'AFK_KICK';
+}
+
+export interface PlatformGameSummary {
+  gameId: string;
+  matchId: number;
+  ended: boolean;
+  cancelled: boolean;
+  players: { id: string; netPoints: number }[];
+}
+
+export type GameChangeListener = (gameId: string, kicked: KickedPlayer[]) => void;
+
+const TURN_TIMEOUT_LIMITS_SECONDS = { min: 10, max: 300 };
+
 @Injectable()
-export class GameService {
+export class GameService implements BeforeApplicationShutdown {
   private readonly games = new Map<string, GameState>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+  private readonly changeListeners: GameChangeListener[] = [];
+  /** Platform matches cancelled through abandon (as opposed to finished by play). */
+  private readonly cancelledGames = new Set<string>();
+  private shuttingDown = false;
   private readonly matchGames = new Map<number, { fingerprint: string; gameId: string }>();
   private readonly actions = new Map<string, { fingerprint: string; revision: number }>();
   private readonly lobbies = new Map<string, Lobby>();
+  // A 4-digit passcode has 10,000 values: after 5 wrong guesses a lobby refuses passcodes for the rest of the minute.
+  private readonly passcodeFailures = new RateLimiter(5, 60_000);
 
   initialize(
     input: InitializeGameDto,
@@ -49,14 +83,14 @@ export class GameService {
     const ids = input.players.map((player) => player.id);
     if (new Set(ids).size !== ids.length) throw new ConflictException('Player IDs must be unique');
     if (input.allowSpectating === true) throw new ConflictException('Spectator access is not available');
-    if (input.gameConfig && Object.keys(input.gameConfig).length > 0) {
-      throw new ConflictException('Unsupported Blackjack configuration');
-    }
+    if (this.shuttingDown) throw new ServiceUnavailableException('The game server is shutting down');
+    const turnTimeoutMs = this.parseGameConfig(input.gameConfig ?? {});
     const normalized = {
       players: input.players.map(({ id, name }) => ({ id, name })),
       allowSpectating: input.allowSpectating ?? false,
       practiceMode,
       elimination,
+      turnTimeoutMs,
     };
     const fingerprint = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
     const existing = this.matchGames.get(input.matchId);
@@ -72,10 +106,51 @@ export class GameService {
       allowSpectating: normalized.allowSpectating,
       practiceMode,
       elimination,
+      turnTimeoutMs,
     });
     this.games.set(gameId, game);
     this.matchGames.set(input.matchId, { fingerprint, gameId });
+    refreshDeadline(game, Date.now(), FIRST_CONNECT_GRACE_MS);
+    this.schedule(game);
     return { success: true, data: { gameId, matchId: input.matchId } };
+  }
+
+  /**
+   * Called after every change, from any source (socket, HTTP or timer). The gateway pushes snapshots from here;
+   * platform sync reports lifecycle events.
+   */
+  onGameChanged(listener: GameChangeListener): void {
+    this.changeListeners.push(listener);
+  }
+
+  /** Lifecycle facts for a match ElBat7a created through `initialize`; undefined for dev tables and unknown IDs. */
+  platformSummary(gameId: string): PlatformGameSummary | undefined {
+    const game = this.games.get(gameId);
+    if (!game || game.practiceMode) return undefined;
+    return {
+      gameId,
+      matchId: game.matchId,
+      ended: game.phase === 'COMPLETE',
+      cancelled: this.cancelledGames.has(gameId),
+      players: game.players.map((player) => ({ id: player.id, netPoints: player.netPoints })),
+    };
+  }
+
+  /** Platform matches still in play, for the session heartbeat. */
+  activePlatformGameIds(): string[] {
+    return [...this.games.values()]
+      .filter((game) => !game.practiceMode && game.phase !== 'COMPLETE')
+      .map((game) => game.gameId);
+  }
+
+  isReady(): boolean {
+    return !this.shuttingDown;
+  }
+
+  beforeApplicationShutdown(): void {
+    this.shuttingDown = true;
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
   }
 
   listLobbies() {
@@ -107,8 +182,15 @@ export class GameService {
 
   joinLobby(lobbyId: string, playerId: string, name: string, passcode?: string) {
     const lobby = this.getLobbyRecord(lobbyId);
-    // shortcut: no attempt limit, so a 4-digit code is brute-forceable; add rate limiting before production.
-    if (lobby.passcode && passcode !== lobby.passcode) throw new ForbiddenException('Incorrect lobby passcode');
+    if (lobby.passcode) {
+      if (this.passcodeFailures.blocked(lobbyId)) {
+        throw new HttpException('Too many wrong passcodes; try again in a minute', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      if (passcode !== lobby.passcode) {
+        this.passcodeFailures.hit(lobbyId);
+        throw new ForbiddenException('Incorrect lobby passcode');
+      }
+    }
     if (lobby.status !== 'WAITING') throw new ConflictException('This lobby has already started');
     const existing = lobby.players.find((player) => player.id === playerId);
     if (existing) return this.lobbyView(lobby);
@@ -154,15 +236,16 @@ export class GameService {
   /** Player-initiated exit: lobby tables kick the leaver and keep going; other games are cancelled as before. */
   leave(gameId: string, playerId: string) {
     const game = this.getGame(gameId);
-    if (!game.elimination) return this.abandon(gameId, playerId, 'ABANDON');
+    if (!game.elimination) return this.abandon(gameId, playerId, 'ABANDON', true);
+    const wasIn = game.players.find((player) => player.id === playerId)?.out !== 'left';
     try {
       leaveGame(game, playerId);
     } catch (error) {
       this.throwRuleError(error);
     }
-    const lobby = this.lobbyForGame(gameId);
-    if (lobby?.players.some((player) => player.id === playerId)) this.leaveLobby(lobby.id, playerId);
+    this.removeFromLobby(gameId, playerId);
     this.endLobbyIfOver(game);
+    this.changed(game, wasIn ? [{ playerId, reason: 'ABANDON' }] : []);
     return {
       success: true,
       ended: game.gameOver ?? false,
@@ -255,7 +338,11 @@ export class GameService {
     return { success: true, rejoinable: game.phase !== 'COMPLETE', gameEnded: game.phase === 'COMPLETE' };
   }
 
-  abandon(gameId: string, playerId: string, reason: string) {
+  /**
+   * Cancels an unfinished deal and refunds wagers. `playerInitiated` marks a player's own leave-game (reported to
+   * the platform as a player exit); the platform's internal-abandon is not echoed back.
+   */
+  abandon(gameId: string, playerId: string, reason: string, playerInitiated = false) {
     const game = this.getGame(gameId);
     if (!game.players.some((player) => player.id === playerId)) throw new ForbiddenException('Player is not part of this match');
     const alreadyComplete = game.phase === 'COMPLETE';
@@ -267,6 +354,8 @@ export class GameService {
       game.phase = 'COMPLETE';
       game.endedAt = Date.now();
       game.revision += 1;
+      this.cancelledGames.add(gameId);
+      this.changed(game, playerInitiated ? [{ playerId, reason: 'ABANDON' }] : []);
     }
     return {
       success: true,
@@ -282,6 +371,8 @@ export class GameService {
     if (!game) return;
     this.games.delete(gameId);
     this.matchGames.delete(game.matchId);
+    clearTimeout(this.timers.get(gameId));
+    this.timers.delete(gameId);
     for (const key of this.actions.keys()) {
       if (key.startsWith(`${gameId}:`)) this.actions.delete(key);
     }
@@ -315,7 +406,58 @@ export class GameService {
     }
     this.endLobbyIfOver(game);
     this.actions.set(key, { fingerprint, revision: game.revision });
+    this.changed(game);
     return game.revision;
+  }
+
+  /** After every committed transition: restart the AFK deadline if the wait changed, re-arm the timer, notify. */
+  private changed(game: GameState, kicked: KickedPlayer[] = []): void {
+    refreshDeadline(game, Date.now());
+    this.schedule(game);
+    for (const listener of this.changeListeners) listener(game.gameId, kicked);
+  }
+
+  private schedule(game: GameState): void {
+    clearTimeout(this.timers.get(game.gameId));
+    this.timers.delete(game.gameId);
+    if (game.deadlineMs === undefined || this.shuttingDown) return;
+    const timer = setTimeout(() => this.expire(game.gameId), Math.max(0, game.deadlineMs - Date.now()) + 25);
+    timer.unref();
+    this.timers.set(game.gameId, timer);
+  }
+
+  /** Timer callback. expireTurn re-checks the deadline itself, so a stale or early timer changes nothing. */
+  private expire(gameId: string): void {
+    this.timers.delete(gameId);
+    const game = this.games.get(gameId);
+    if (!game) return;
+    const revision = game.revision;
+    const kicked = expireTurn(game, Date.now());
+    for (const playerId of kicked) this.removeFromLobby(gameId, playerId);
+    this.endLobbyIfOver(game);
+    if (game.revision === revision) {
+      this.schedule(game);
+      return;
+    }
+    this.changed(game, kicked.map((playerId) => ({ playerId, reason: 'AFK_KICK' as const })));
+  }
+
+  private removeFromLobby(gameId: string, playerId: string): void {
+    const lobby = this.lobbyForGame(gameId);
+    if (lobby?.players.some((player) => player.id === playerId)) this.leaveLobby(lobby.id, playerId);
+  }
+
+  /** ElBat7a may set `turnTimeoutSeconds` (integer, 10–300) in `initialize`; any other key is rejected. */
+  private parseGameConfig(config: Record<string, unknown>): number {
+    const unknownKeys = Object.keys(config).filter((key) => key !== 'turnTimeoutSeconds');
+    if (unknownKeys.length > 0) throw new ConflictException(`Unsupported Blackjack configuration: ${unknownKeys.join(', ')}`);
+    const seconds = config.turnTimeoutSeconds;
+    if (seconds === undefined) return DEFAULT_TURN_TIMEOUT_MS;
+    const { min, max } = TURN_TIMEOUT_LIMITS_SECONDS;
+    if (!Number.isInteger(seconds) || (seconds as number) < min || (seconds as number) > max) {
+      throw new BadRequestException(`turnTimeoutSeconds must be an integer from ${min} to ${max}`);
+    }
+    return (seconds as number) * 1000;
   }
 
   private throwRuleError(error: unknown): never {

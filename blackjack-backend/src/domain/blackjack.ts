@@ -25,7 +25,10 @@ export interface Player {
   hands: Hand[];
   chips: number;
   betPlaced: boolean;
+  /** Chips won or lost over the whole game (chips minus the starting 1,000). */
   netPoints: number;
+  /** Chips at the start of the current hand, so the hand's own result can be shown. */
+  roundStartChips: number;
   /** Pressed continue after a finished hand; the next hand deals once every active player is ready. */
   ready: boolean;
   /** Set once a multiplayer player can no longer play: busted (out of chips) or left. They may still spectate. */
@@ -38,6 +41,12 @@ export interface GameState {
   readonly practiceMode: boolean;
   /** Lobby games: broke players are knocked out (no refill) and the game ends when at most one player is left (none, solo). */
   readonly elimination: boolean;
+  /** Max time a player who is due to act may stay idle (configurable per game; default 30 s). */
+  readonly turnTimeoutMs: number;
+  /** Absolute epoch ms when the players currently due to act time out; absent when nobody is due. */
+  deadlineMs?: number;
+  /** Identifies the current wait so the deadline restarts only when the wait changes. */
+  deadlineKey?: string;
   revision: number;
   phase: Phase;
   readonly players: Player[];
@@ -68,6 +77,8 @@ export interface PlayerView {
   readonly chips: number;
   readonly betPlaced: boolean;
   readonly netPoints: number;
+  /** Chips won or lost in the current hand only. */
+  readonly roundNet: number;
   readonly ready: boolean;
   readonly out?: 'busted' | 'left';
 }
@@ -94,6 +105,7 @@ export interface GameView {
     readonly legalActions: readonly ActionKind[];
   };
   readonly outcome?: string;
+  readonly turnDeadlineMs?: number;
   readonly gameOver: boolean;
   readonly winnerId?: string;
 }
@@ -103,6 +115,10 @@ export interface RandomSource {
 }
 
 export const systemRandom: RandomSource = { int: (maxExclusive) => randomInt(maxExclusive) };
+
+export const DEFAULT_TURN_TIMEOUT_MS = 30_000;
+/** Extra time on a new game's first deadline, so players can load the table before they can be timed out. */
+export const FIRST_CONNECT_GRACE_MS = 30_000;
 
 const SUITS: readonly Suit[] = ['clubs', 'diamonds', 'hearts', 'spades'];
 const RANKS: readonly Rank[] = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
@@ -152,6 +168,7 @@ export function createGame(input: {
   allowSpectating?: boolean;
   practiceMode?: boolean;
   elimination?: boolean;
+  turnTimeoutMs?: number;
   now?: number;
   deck?: Card[];
 }): GameState {
@@ -166,6 +183,7 @@ export function createGame(input: {
     matchId: input.matchId,
     practiceMode: input.practiceMode ?? false,
     elimination: input.elimination ?? false,
+    turnTimeoutMs: input.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
     revision: 0,
     phase: 'BETTING',
     players: input.players.map((player) => ({
@@ -175,6 +193,7 @@ export function createGame(input: {
       chips: 1000,
       betPlaced: false,
       netPoints: 0,
+      roundStartChips: 1000,
       ready: false,
     })),
     dealer: { cards: [], wager: 0, stood: false, doubled: false, split: false, splitAces: false },
@@ -202,6 +221,7 @@ function prepareNextRound(state: GameState): void {
     player.hands = [];
     player.betPlaced = false;
     player.ready = false;
+    player.roundStartChips = player.chips;
   }
 }
 
@@ -231,6 +251,7 @@ export function restartPractice(state: GameState, playerId: string): void {
   if (state.phase === 'BETTING' && player.betPlaced) throw new Error('BET_ALREADY_PLACED');
   player.chips = 1000;
   player.netPoints = 0;
+  player.roundStartChips = 1000;
   if (state.phase === 'COMPLETE') prepareNextRound(state);
   state.revision += 1;
 }
@@ -351,6 +372,62 @@ export function leaveGame(state: GameState, playerId: string, now = Date.now()):
     checkGameOver(state, now);
   }
   state.revision += 1;
+}
+
+/** Players the table is currently waiting on. Busted spectators and kicked players are never due. */
+export function playersDueToAct(state: GameState): string[] {
+  if (state.gameOver) return [];
+  const active = activePlayers(state);
+  switch (state.phase) {
+    case 'BETTING':
+      // Outside elimination, a broke solo player must choose to restart, which is not a timed wait.
+      return active.filter((player) => !player.betPlaced && (state.elimination || player.chips >= 10)).map((player) => player.id);
+    case 'PLAYING':
+      return state.players[state.currentSeat] ? [state.players[state.currentSeat].id] : [];
+    case 'COMPLETE':
+      return state.elimination ? active.filter((player) => !player.ready).map((player) => player.id) : [];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Restart the deadline when the wait changes: every move in PLAYING (only the current player acts), and each new
+ * betting or ready-up phase. Other players' bets or ready-ups do not extend an idle player's deadline.
+ */
+export function refreshDeadline(state: GameState, now: number, extraMs = 0): void {
+  if (playersDueToAct(state).length === 0) {
+    delete state.deadlineMs;
+    delete state.deadlineKey;
+    return;
+  }
+  const key = state.phase === 'PLAYING' ? `PLAYING:${state.revision}` : state.phase;
+  if (key === state.deadlineKey) return;
+  state.deadlineKey = key;
+  state.deadlineMs = now + state.turnTimeoutMs + extraMs;
+}
+
+/**
+ * Apply the AFK policy once the deadline has passed. Elimination tables kick idle players exactly like Leave table.
+ * One-deal matches, where a leave cancels the match for everyone, act for them instead: minimum bet, or stand.
+ * Returns the kicked player IDs.
+ */
+export function expireTurn(state: GameState, now: number): string[] {
+  if (state.deadlineMs === undefined || now < state.deadlineMs) return [];
+  const kicked: string[] = [];
+  for (const playerId of playersDueToAct(state)) {
+    // Once kicks leave one player, the game is over and that player wins; they are not kicked as well.
+    if (state.gameOver) break;
+    if (state.elimination) {
+      leaveGame(state, playerId, now);
+      kicked.push(playerId);
+    } else if (state.phase === 'BETTING') {
+      placeBet(state, playerId, 10, now);
+    } else if (state.phase === 'PLAYING' && state.players[state.currentSeat]?.id === playerId) {
+      act(state, playerId, 'stand', now);
+    }
+  }
+  return kicked;
 }
 
 function settleAfterPlayers(state: GameState, now: number): void {
@@ -490,6 +567,7 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
       chips: player.chips,
       betPlaced: player.betPlaced,
       netPoints: player.netPoints,
+      roundNet: player.chips - player.roundStartChips,
       ready: player.ready,
       ...(player.out ? { out: player.out } : {}),
     })),
@@ -499,6 +577,7 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
       holeCardHidden: hideHoleCard,
     },
     ...(currentPlayer ? { currentPlayerId: currentPlayer.id, currentHandIndex: state.currentHand } : {}),
+    ...(state.deadlineMs !== undefined ? { turnDeadlineMs: state.deadlineMs } : {}),
     self: { playerId, legalActions: legalActions(state, playerId) },
     ...(state.phase === 'COMPLETE' ? { outcome: state.gameOver ? 'Game over' : 'Round complete' } : {}),
     gameOver: state.gameOver ?? false,
@@ -534,6 +613,7 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
       chips: player.chips,
       betPlaced: player.betPlaced,
       netPoints: player.netPoints,
+      roundNet: player.chips - player.roundStartChips,
       ready: player.ready,
       ...(player.out ? { out: player.out } : {}),
     })),
@@ -543,6 +623,7 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
       holeCardHidden: hideHoleCard,
     },
     ...(currentPlayer ? { currentPlayerId: currentPlayer.id, currentHandIndex: state.currentHand } : {}),
+    ...(state.deadlineMs !== undefined ? { turnDeadlineMs: state.deadlineMs } : {}),
     ...(state.phase === 'COMPLETE' ? { outcome: state.gameOver ? 'Game over' : 'Round complete' } : {}),
     gameOver: state.gameOver ?? false,
     ...(state.winnerId ? { winnerId: state.winnerId } : {}),

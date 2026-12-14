@@ -6,11 +6,14 @@ import {
   createGame,
   createShuffledDeck,
   continuePracticeRound,
+  expireTurn,
   handValue,
   leaveGame,
   legalActions,
   placeBet,
+  playersDueToAct,
   projectForPlayer,
+  refreshDeadline,
   restartPractice,
 } from '../src/domain/blackjack';
 
@@ -254,6 +257,69 @@ describe('Blackjack rules', () => {
     assert.equal(game.phase, 'COMPLETE');
     leaveGame(game, 'c');
     assert.equal(game.phase, 'BETTING');
+  });
+
+  it('kicks idle players at the AFK deadline in elimination tables, without others extending it', () => {
+    const game = table();
+    refreshDeadline(game, 0);
+    assert.equal(game.deadlineMs, 30_000);
+    placeBet(game, 'a', 100, 1_000);
+    placeBet(game, 'b', 100, 2_000);
+    refreshDeadline(game, 2_000);
+    assert.equal(game.deadlineMs, 30_000, 'other players betting does not extend the idle player\'s deadline');
+    assert.deepEqual(playersDueToAct(game), ['c']);
+    assert.deepEqual(expireTurn(game, 29_999), []);
+    assert.deepEqual(expireTurn(game, 30_000), ['c']);
+    assert.equal(game.phase, 'PLAYING', 'the hand deals once the idle player is gone');
+
+    refreshDeadline(game, 31_000);
+    assert.equal(game.deadlineMs, 61_000);
+    assert.deepEqual(expireTurn(game, 61_000), ['a']);
+    assert.equal(projectForPlayer(game, 'b').currentPlayerId, 'b');
+    assert.deepEqual(projectForPlayer(game, 'b').players.map((player) => player.id), ['b'], 'a and c were kicked');
+  });
+
+  it('ends the game instead of kicking the last player when everyone idles', () => {
+    const game = table();
+    refreshDeadline(game, 0);
+    assert.deepEqual(expireTurn(game, 30_000), ['a', 'b']);
+    assert.equal(game.gameOver, true);
+    assert.equal(game.winnerId, 'c');
+  });
+
+  it('acts for idle players in one-deal matches instead of kicking them', () => {
+    const game = createGame({
+      gameId: 'platform',
+      matchId: 3,
+      players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }],
+      turnTimeoutMs: 45_000,
+      deck: drawDeck(card('10'), card('6'), card('10'), card('7'), card('10'), card('9')),
+    });
+    refreshDeadline(game, 0);
+    assert.equal(game.deadlineMs, 45_000);
+    assert.deepEqual(expireTurn(game, 45_000), []);
+    assert.equal(game.phase, 'PLAYING');
+    assert.deepEqual(game.players.map((player) => player.hands[0].wager), [10, 10], 'both were auto-bet the minimum');
+    refreshDeadline(game, 45_000);
+    expireTurn(game, 90_000);
+    assert.equal(projectForPlayer(game, 'a').currentPlayerId, 'b', 'the idle player auto-stood');
+    assert.equal(game.players[0].out, undefined);
+  });
+
+  it('reports each hand\'s own result separately from the whole-game total', () => {
+    const game = table();
+    for (const id of ['a', 'b', 'c']) placeBet(game, id, 100);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    // Hand 1: a and b lose 100 with 16; c wins 100 with 19 against the dealer's 18.
+    assert.deepEqual(projectForPlayer(game, 'a').players.map((player) => player.roundNet), [-100, -100, 100]);
+    for (const id of ['a', 'b', 'c']) continuePracticeRound(game, id);
+    game.deck = drawDeck(card('10'), card('9'), card('10'), card('6'), card('10'), card('6'), card('10'), card('8'));
+    for (const id of ['a', 'b', 'c']) placeBet(game, id, 50);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    // Hand 2: a wins 50, b and c lose 50.
+    const view = projectForPlayer(game, 'a');
+    assert.deepEqual(view.players.map((player) => player.roundNet), [50, -50, -50]);
+    assert.deepEqual(view.players.map((player) => player.netPoints), [-50, -150, 50], 'netPoints still totals the game');
   });
 });
 

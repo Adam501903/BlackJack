@@ -13,6 +13,9 @@ class GameSocketClient {
     required this.onSnapshot,
     required this.onStatus,
     required this.onError,
+    required this.onJoinRejected,
+    required this.onKicked,
+    required this.onPresence,
   });
 
   final GameLaunchConfig launch;
@@ -20,6 +23,13 @@ class GameSocketClient {
   final void Function(GameSnapshot snapshot) onSnapshot;
   final void Function(bool connected) onStatus;
   final void Function(String message) onError;
+
+  /// The server refused to seat this player (e.g. FORBIDDEN after being kicked, NOT_FOUND after a restart).
+  final void Function(String code, String message) onJoinRejected;
+
+  /// This player was removed from the table: `ABANDON` (they left) or `AFK_KICK` (inactivity).
+  final void Function(String reason) onKicked;
+  final void Function(String playerId, bool online) onPresence;
   io.Socket? _socket;
 
   void connect() {
@@ -38,7 +48,13 @@ class GameSocketClient {
       socket.emitWithAck(
         'join-game',
         {'gameId': launch.gameId, 'playerId': launch.viewerId},
-        ack: _handleSnapshot,
+        ack: (dynamic data) {
+          if (data is Map && data['success'] == false) {
+            onJoinRejected('${data['code']}', '${data['message']}');
+          } else {
+            _handleSnapshot(data);
+          }
+        },
       );
     });
     socket.onDisconnect((_) => onStatus(false));
@@ -50,6 +66,21 @@ class GameSocketClient {
     socket.on('move-error', (dynamic data) {
       final message = data is Map ? data['message'] : null;
       onError(message is String ? message : 'That move was not accepted.');
+    });
+    socket.on('player-exited', (dynamic data) {
+      if (data is Map && data['playerId'] == launch.viewerId) {
+        onKicked('${data['reason']}');
+      }
+    });
+    socket.on('player-disconnected', (dynamic data) {
+      if (data is Map && data['playerId'] is String) {
+        onPresence(data['playerId'] as String, false);
+      }
+    });
+    socket.on('player-reconnected', (dynamic data) {
+      if (data is Map && data['playerId'] is String) {
+        onPresence(data['playerId'] as String, true);
+      }
     });
     socket.on('error', (dynamic data) {
       final message = data is Map ? data['message'] : null;
@@ -129,7 +160,10 @@ class GameSocketClient {
       payload,
       ack: (dynamic response) {
         if (response is Map && response['success'] != true) {
-          onError('The game server rejected the request.');
+          final message = response['message'];
+          onError(message is String
+              ? message
+              : 'The game server rejected the request.');
         }
       },
     );

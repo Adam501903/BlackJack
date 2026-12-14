@@ -18,7 +18,26 @@ class GameController extends ChangeNotifier {
   GameSnapshot? snapshot;
   ConnectionPhase connectionPhase = ConnectionPhase.connecting;
   String? errorMessage;
+
+  /// Set when the server removed this player: 'AFK_KICK' or 'ABANDON'.
+  String? kickedReason;
+
+  /// False when the server refused the seat for good (not a member, game gone), so retrying cannot help.
+  bool canRetry = true;
+  final Set<String> offlinePlayerIds = {};
+  int _snapshotReceivedAtMs = 0;
   bool _disposed = false;
+
+  /// Seconds left before the AFK timeout, using the server clock so a wrong device clock doesn't matter.
+  int? get secondsToDeadline {
+    final current = snapshot;
+    final deadline = current?.turnDeadlineMs;
+    if (current == null || deadline == null) return null;
+    final serverNow = current.serverTimeMs +
+        (DateTime.now().millisecondsSinceEpoch - _snapshotReceivedAtMs);
+    final remaining = ((deadline - serverNow) / 1000).ceil();
+    return remaining < 0 ? 0 : remaining;
+  }
 
   Future<void> connect() async {
     if (launch.role != GameViewerRole.player) {
@@ -46,6 +65,20 @@ class GameController extends ChangeNotifier {
         },
         onError: (message) {
           errorMessage = message;
+          _notify();
+        },
+        onJoinRejected: (code, message) {
+          canRetry = code != 'FORBIDDEN' && code != 'NOT_FOUND';
+          _setFailure(message);
+        },
+        onKicked: (reason) {
+          kickedReason = reason;
+          _notify();
+        },
+        onPresence: (playerId, online) {
+          online
+              ? offlinePlayerIds.remove(playerId)
+              : offlinePlayerIds.add(playerId);
           _notify();
         },
       )..connect();
@@ -122,6 +155,11 @@ class GameController extends ChangeNotifier {
   }
 
   Future<void> leave() async {
+    if (kickedReason != null || connectionPhase == ConnectionPhase.failed) {
+      // Already off the table (or never seated): just go back.
+      host.onReturnToLobby();
+      return;
+    }
     try {
       await _client?.leaveGame();
     } catch (error) {
@@ -140,7 +178,9 @@ class GameController extends ChangeNotifier {
           'The game server returned a snapshot for a different player.');
       return;
     }
+    if (snapshot == null) offlinePlayerIds.addAll(next.offlinePlayerIds);
     snapshot = next;
+    _snapshotReceivedAtMs = DateTime.now().millisecondsSinceEpoch;
     errorMessage = null;
     if (next.phase == 'COMPLETE' && !next.practiceMode) {
       unawaited(host.onGameFinished(launch.gameId).then<void>(

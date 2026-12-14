@@ -14,6 +14,7 @@ import {
   LobbyPlayerDto,
 } from './game.dto';
 import { GameService } from './game.service';
+import { PlatformSyncService } from '../platform/platform-sync.service';
 
 interface AuthenticatedRequest extends Request {
   user: { uid: string };
@@ -21,7 +22,21 @@ interface AuthenticatedRequest extends Request {
 
 @Controller('api/games')
 export class GameController {
-  constructor(private readonly games: GameService) {}
+  constructor(private readonly games: GameService, private readonly platform: PlatformSyncService) {}
+
+  /** Operators: platform reports still pending, those that gave up (need reconciliation), and delivered count. */
+  @Post('internal/settlements')
+  @UseGuards(InternalAuthGuard)
+  settlements(@Body() _body: Record<string, never>) {
+    return this.platform.report();
+  }
+
+  /** Operators: requeue reports that gave up, after fixing the cause. Each resends its original body. */
+  @Post('internal/settlements/retry')
+  @UseGuards(InternalAuthGuard)
+  retrySettlements(@Body() _body: Record<string, never>) {
+    return this.platform.retryExhausted();
+  }
 
   @Post('initialize')
   @UseGuards(InternalAuthGuard)

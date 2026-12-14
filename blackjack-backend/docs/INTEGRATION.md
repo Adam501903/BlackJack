@@ -12,8 +12,8 @@ game:
   teams: false
   score_direction: higher
   rounds_per_match: one_deal (platform matches); elimination multi-hand mode exists only in the development lobby
-  config_schema: none
-  config_defaults: {}
+  config_schema: "gameConfig: { turnTimeoutSeconds?: integer 10-300 }; any other key is rejected"
+  config_defaults: { turnTimeoutSeconds: 30 }
 capabilities:
   spectators: false
   bots: []
@@ -27,7 +27,7 @@ backend:
   start_command: npm run start
   test_command: npm test
   backend_origin_env: GAME_BACKEND_URL_DEV / GAME_BACKEND_URL_PROD
-  platform_base_url_env: PLATFORM_URL_DEV / PLATFORM_URL_PROD (reserved; callbacks not enabled)
+  platform_base_url_env: PLATFORM_URL_DEV / PLATFORM_URL_PROD (chosen by CURRENT_ENV; required in production)
   initialize_path: /api/games/initialize
   health_paths: [/health/live, /health/ready]
   socket_path: /socket.io
@@ -37,7 +37,7 @@ backend:
   persistence: process memory
   restart_policy: cancel volatile instances; no ranked settlement
   scaling_model: single process and single replica only
-  settlement_reconciliation: no ranked/currency callbacks; coordinate practice cancellation with platform
+  settlement_reconciliation: "in-memory outbox with retries; POST /api/games/internal/settlements lists pending/exhausted reports, POST /api/games/internal/settlements/retry requeues them; undelivered reports are lost on restart (count logged)" 
 flutter:
   repository: ./blackjack-flutter
   revision: local-workspace
@@ -55,15 +55,17 @@ flutter:
   asset_manifest: none in this repository; card faces/backs come from the playing_cards package's declared assets (Apache-2.0)
   dependency_setup: packages/blackjack_game/pubspec.yaml and app/pubspec.yaml
 verification:
-  test_report: npm test; flutter test and flutter analyze in package and app
-  two_client_demo: docs/PROTOCOL.md and README.md local launch steps
-  embedded_host_demo: not yet available; host adapter interface is exported
+  test_report: CI (.github/workflows/ci.yml) runs npm run build + npm test, and flutter analyze/test/build web for the package, app and example_host
+  two_client_demo: automated in test/gateway.spec.ts (signed initialize, two socket clients play a full match, one reconnects midgame); manual steps in README.md
+  embedded_host_demo: blackjack-flutter/example_host (own theme, navigation and GameHost adapter; flutter test / flutter run)
   known_limitations:
     - game type ID and production URLs await maintainer assignment
     - no database recovery, ranked results, or platform currency
     - spectator roster integration and platform lobby bot support are disabled
-    - no turn deadline, disconnect grace or AFK policy is enabled; a closed tab can stall a table
-    - no platform lifecycle callbacks (heartbeat, results, match finish, session end, player exit)
+    - AFK policy is per-turn only (no strike counting); a disconnected player keeps their seat until their turn times out
+    - lifecycle reports are tested against the local stub only, not the real ElBat7a platform
+    - the report outbox is in memory, so undelivered reports are lost on restart
+    - no stats submission (practice only)
     - elimination mode, ready-up and rematch exist only in the development lobby
     - no rate limiting (including on the development lobby's 4-digit passcodes)
     - web was built and tested; native platform builds need verification
@@ -93,5 +95,15 @@ What it adds, and what that means for integration:
 2. Ensure lobby configuration disallows simulated player bots and ranked/currency rewards.
 3. Configure the production Firebase project, HMAC secret, HTTPS origin, CORS allowlist, and single-replica backend URL.
 4. Review the result/cancellation policy and session release behavior with platform maintainers.
-5. Add persistence/recovery, durable settlement reconciliation, and platform callback retries before any ranked mode.
-6. Validate the package and host adapter in a second ElBat7a host; verify Android/iOS Socket.IO behavior before advertising those platforms.
+5. Confirm the lifecycle contract with the maintainer (see below) and run it against a real platform instance.
+6. Add persistence/recovery and a durable outbox before any ranked mode.
+7. Validate the package and host adapter in a second ElBat7a host; verify Android/iOS Socket.IO behavior before advertising those platforms.
+
+## Platform reporting: questions for the maintainer
+
+The game reports heartbeat, player exits, match finish and session end as described in `PROTOCOL.md`. These points follow the integration guide where it is explicit, and take the cautious option where it leaves the choice to the maintainer:
+
+1. **Practice results.** No stats are submitted, so match finish sends `statsAlreadyProcessed: false`; the guide allows `true` only after a confirmed stats submission. Does the platform then compute ratings or rewards from `results` itself? If so, practice matches need a flag or a different call.
+2. **Cancelled matches.** A player's own leave cancels the match. The game reports both player-exit calls and session end, but no match finish. Is that the cancellation the platform expects?
+3. **Deduplication.** Retries resend an identical body with an `x-idempotency-key` header. Does the platform deduplicate match finish and exits by `matchId` and user, or by that header?
+

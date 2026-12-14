@@ -23,6 +23,16 @@ BlackjackScreen(
 
 Implement `GameHost.getIdToken` with the host's Firebase ID token, `buildAvatar` with the platform avatar widget, `onGameFinished` to release/refresh host session state, and leave/return hooks for navigation. Pass the launch URL and values received from the platform; do not hardcode a production URL or numeric game type ID. The backend refuses client-supplied identity that does not match the verified Firebase UID.
 
+The inactivity limit is set by the ElBat7a **backend**, not by the Flutter embed: pass `gameConfig: { "turnTimeoutSeconds": N }` (10–300, default 30) in the signed `initialize` request. The screen shows the countdown from the snapshot's `turnDeadlineMs`. It also shows:
+
+- **OFFLINE** on the seat of a player whose connection dropped.
+- A "removed for inactivity" screen when this player is AFK-kicked.
+- The server's actual error message when a request is refused, e.g. "Player is not part of this match", with Back instead of an endless spinner.
+
+All of these lead back through `GameHost.onReturnToLobby`.
+
+`example_host/` is a minimal second host that does exactly this with its own adapter (`ExampleHost`), theme and navigation, and nothing from the standalone app. Its test opens the screen and checks that Back hands navigation to the host. Use it as the template for ElBat7a's adapter.
+
 `StandaloneGameHost` is deliberately a local development adapter: it returns a `dev:<player-id>` token. The backend accepts that token only when `DEV_AUTH_ENABLED=true` and never in production.
 
 ## UI and assets

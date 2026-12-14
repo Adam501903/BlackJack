@@ -1,26 +1,56 @@
 import {
   ConnectedSocket,
   MessageBody,
+  OnGatewayDisconnect,
   OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
-import { BadRequestException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, HttpException, HttpStatus, Logger, UnauthorizedException } from '@nestjs/common';
 import { Server, Socket } from 'socket.io';
 import { AuthService } from '../auth/auth.service';
 import { getCorsOrigins } from '../config/cors';
+import { RateLimiter } from '../common/rate-limiter';
 import { ActionKind } from '../domain/blackjack';
-import { GameService } from './game.service';
+import { GameService, KickedPlayer } from './game.service';
 
 interface ClientSocket extends Socket {
   data: { playerId?: string; joinedGameId?: string };
 }
 
-@WebSocketGateway({ cors: { origin: getCorsOrigins() } })
-export class GameGateway implements OnGatewayInit {
+/** Every rejected request is acknowledged with this, so clients never wait on a reply that will not come. */
+interface FailureAck {
+  success: false;
+  code: string;
+  message: string;
+  actionId?: string;
+}
+
+const ERROR_CODES: Record<number, string> = {
+  400: 'INVALID_REQUEST',
+  401: 'UNAUTHORIZED',
+  403: 'FORBIDDEN',
+  404: 'NOT_FOUND',
+  409: 'CONFLICT',
+  429: 'RATE_LIMITED',
+  503: 'UNAVAILABLE',
+};
+
+// Commands are a few hundred bytes; refuse anything far larger before it is parsed.
+const MAX_SOCKET_PAYLOAD_BYTES = 16 * 1024;
+
+@WebSocketGateway({ cors: { origin: getCorsOrigins() }, maxHttpBufferSize: MAX_SOCKET_PAYLOAD_BYTES })
+export class GameGateway implements OnGatewayInit, OnGatewayDisconnect {
   @WebSocketServer()
   server!: Server;
+
+  private readonly logger = new Logger(GameGateway.name);
+  /** `gameId:playerId` of players whose last socket for that game disconnected without leaving. */
+  private readonly offline = new Set<string>();
+  // Per socket. Joins are limited separately from moves (guide §6); real play stays far below both.
+  private readonly joinLimiter = new RateLimiter(10, 60_000);
+  private readonly commandLimiter = new RateLimiter(40, 10_000);
 
   constructor(private readonly auth: AuthService, private readonly games: GameService) {}
 
@@ -39,138 +69,183 @@ export class GameGateway implements OnGatewayInit {
         () => next(new Error('Unauthorized')),
       );
     });
+    this.games.onGameChanged((gameId, kicked) => this.broadcast(gameId, kicked));
+  }
+
+  handleDisconnect(client: ClientSocket): void {
+    this.joinLimiter.forget(client.id);
+    this.commandLimiter.forget(client.id);
+    const { playerId, joinedGameId: gameId } = client.data;
+    if (!playerId || !gameId) return;
+    // Another tab of the same player still at the table keeps them online.
+    if (this.roomSockets(gameId).some((socket) => socket.data.playerId === playerId)) return;
+    this.offline.add(`${gameId}:${playerId}`);
+    this.server.to(this.room(gameId)).emit('player-disconnected', { playerId });
   }
 
   @SubscribeMessage('join-game')
   joinGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const join = this.validateJoin(body);
-    const playerId = client.data.playerId;
-    if (!playerId || join.playerId !== playerId) {
-      throw new UnauthorizedException('Socket identity mismatch');
+    try {
+      this.limit(this.joinLimiter, client);
+      const join = this.validateJoin(body);
+      const playerId = client.data.playerId;
+      if (!playerId || join.playerId !== playerId) {
+        throw new UnauthorizedException('Socket identity mismatch');
+      }
+      const snapshot = this.games.stateForPlayer(join.gameId, playerId);
+      if (client.data.joinedGameId && client.data.joinedGameId !== join.gameId) void client.leave(this.room(client.data.joinedGameId));
+      client.data.joinedGameId = join.gameId;
+      void client.join(this.room(join.gameId));
+      if (this.offline.delete(`${join.gameId}:${playerId}`)) {
+        this.server.to(this.room(join.gameId)).emit('player-reconnected', { playerId });
+      }
+      const offlinePlayerIds = snapshot.players
+        .map((player) => player.id)
+        .filter((id) => this.offline.has(`${join.gameId}:${id}`));
+      return { ...snapshot, offlinePlayerIds };
+    } catch (error) {
+      return this.fail(error);
     }
-    const snapshot = this.games.stateForPlayer(join.gameId, playerId);
-    client.data.joinedGameId = join.gameId;
-    void client.join(`game:${join.gameId}`);
-    return snapshot;
   }
 
   @SubscribeMessage('reconnect-game')
-  reconnectGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: { gameId?: string; playerId?: string }) {
+  reconnectGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
     return this.joinGame(client, body);
   }
 
   @SubscribeMessage('leave-game')
   leaveGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const playerId = this.requirePlayer(client);
-    const gameId = this.requireGame(client);
-    if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
-      throw new BadRequestException('Leave request is invalid');
-    }
-    const result = this.games.leave(gameId, playerId);
-    const cancelled = result.data.outcome !== 'left';
-    if (!cancelled) {
-      // Kicked from the table: this socket gets no further updates for the game.
-      void client.leave(`game:${gameId}`);
-      client.data.joinedGameId = undefined;
-      client.emit('player-exited', { playerId, reason: 'ABANDON' });
-    }
-    for (const [socketId, socket] of this.server.sockets.sockets) {
-      if (!socket.rooms.has(`game:${gameId}`)) continue;
-      const member = socket as ClientSocket;
-      if (member.data.playerId) {
-        try {
-          const snapshot = this.games.stateForPlayer(gameId, member.data.playerId);
-          member.emit('game-state-sync', snapshot);
-          if (cancelled) {
-            member.emit('game-ended', snapshot);
-            member.emit('redirect-to-lobby', { gameId, reason: 'ABANDON' });
-          }
-        } catch {
-          member.emit('error', { code: 'FORBIDDEN', message: 'Game view is unavailable' });
+    try {
+      this.limit(this.commandLimiter, client);
+      const playerId = this.requirePlayer(client);
+      const gameId = this.requireGame(client);
+      if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
+        throw new BadRequestException('Leave request is invalid');
+      }
+      // Kicking the leaver from a lobby table and pushing new snapshots happens in the change listener.
+      const result = this.games.leave(gameId, playerId);
+      if (result.data.outcome !== 'left') {
+        // Platform matches: a leave cancels the match for everyone. The listener already sent the others the final
+        // snapshot and told the leaver they exited.
+        for (const socket of this.roomSockets(gameId)) {
+          socket.emit('redirect-to-lobby', { gameId, reason: 'ABANDON' });
         }
       }
-      if (socketId === client.id) member.emit('player-exited', { playerId, reason: 'ABANDON' });
+      return result;
+    } catch (error) {
+      return this.fail(error);
     }
-    return result;
   }
 
   @SubscribeMessage('rematch')
   rematch(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const playerId = this.requirePlayer(client);
-    const gameId = this.requireGame(client);
-    if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
-      throw new BadRequestException('Rematch request is invalid');
-    }
     try {
+      this.limit(this.commandLimiter, client);
+      const playerId = this.requirePlayer(client);
+      const gameId = this.requireGame(client);
+      if (typeof body !== 'object' || body === null || Array.isArray(body) || (body as Record<string, unknown>).gameId !== gameId) {
+        throw new BadRequestException('Rematch request is invalid');
+      }
       return { success: true, lobby: this.games.rematch(gameId, playerId) };
     } catch (error) {
-      // Ack the failure so the popup can show why (e.g. lobby closed, rematch already started).
-      return { success: false, message: error instanceof Error ? error.message : 'Rematch failed' };
+      return this.fail(error);
     }
   }
 
   @SubscribeMessage('place-bet')
   placeBet(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const command = this.validateCommand(body, 'bet');
-    return this.apply(client, command.actionId, command.expectedRevision, () =>
-      this.games.submitBet(this.requireGame(client), this.requirePlayer(client), command.amount, command.actionId, command.expectedRevision));
+    return this.command(client, body, () => {
+      const command = this.validateCommand(body, 'bet');
+      return [command.actionId, this.games.submitBet(this.requireGame(client), this.requirePlayer(client), command.amount, command.actionId, command.expectedRevision)];
+    });
   }
 
   @SubscribeMessage('game-action')
   gameAction(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const command = this.validateCommand(body, 'action');
-    return this.apply(client, command.actionId, command.expectedRevision, () =>
-      this.games.submitAction(this.requireGame(client), this.requirePlayer(client), command.action, command.actionId, command.expectedRevision));
+    return this.command(client, body, () => {
+      const command = this.validateCommand(body, 'action');
+      return [command.actionId, this.games.submitAction(this.requireGame(client), this.requirePlayer(client), command.action, command.actionId, command.expectedRevision)];
+    });
   }
 
   @SubscribeMessage('continue-game')
   continueGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const command = this.validateControlCommand(body);
-    return this.apply(client, command.actionId, command.expectedRevision, () =>
-      this.games.continuePractice(
-        this.requireGame(client),
-        this.requirePlayer(client),
-        command.actionId,
-        command.expectedRevision,
-      ));
+    return this.command(client, body, () => {
+      const command = this.validateControlCommand(body);
+      return [command.actionId, this.games.continuePractice(this.requireGame(client), this.requirePlayer(client), command.actionId, command.expectedRevision)];
+    });
   }
 
   @SubscribeMessage('restart-game')
   restartGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
-    const command = this.validateControlCommand(body);
-    return this.apply(client, command.actionId, command.expectedRevision, () =>
-      this.games.restartPractice(
-        this.requireGame(client),
-        this.requirePlayer(client),
-        command.actionId,
-        command.expectedRevision,
-      ));
+    return this.command(client, body, () => {
+      const command = this.validateControlCommand(body);
+      return [command.actionId, this.games.restartPractice(this.requireGame(client), this.requirePlayer(client), command.actionId, command.expectedRevision)];
+    });
   }
 
-  private apply(client: ClientSocket, actionId: string, _revision: number, transition: () => number) {
+  /** Runs a game command. Snapshots are pushed by the change listener; this only acknowledges or reports the error. */
+  private command(client: ClientSocket, body: unknown, run: () => [string, number]) {
     try {
-      const revision = transition();
-      const gameId = this.requireGame(client);
-      for (const [socketId, socket] of this.server.sockets.sockets) {
-        if (socket.rooms.has(`game:${gameId}`)) {
-          const member = socket as ClientSocket;
-          if (member.data.playerId) {
-            try {
-              const snapshot = this.games.stateForPlayer(gameId, member.data.playerId);
-              member.emit('game-state-sync', snapshot);
-              if (snapshot.phase === 'COMPLETE' && !snapshot.practiceMode) member.emit('game-ended', snapshot);
-            } catch {
-              member.emit('error', { code: 'FORBIDDEN', message: 'Game view is unavailable' });
-            }
-          }
-          if (socketId === client.id) member.emit('action-accepted', { actionId, revision });
-        }
-      }
+      this.limit(this.commandLimiter, client);
+      const [actionId, revision] = run();
+      client.emit('action-accepted', { actionId, revision });
       return { success: true, actionId, revision };
     } catch (error) {
-      client.emit('move-error', { code: 'ILLEGAL_ACTION', message: error instanceof Error ? error.message : 'Action rejected', actionId });
-      throw error;
+      const rawActionId = typeof body === 'object' && body !== null ? (body as Record<string, unknown>).actionId : undefined;
+      const failure = this.fail(error, typeof rawActionId === 'string' ? rawActionId : undefined);
+      client.emit('move-error', { code: failure.code, message: failure.message, actionId: failure.actionId });
+      return failure;
     }
+  }
+
+  /** Pushes each player their own snapshot; kicked players' sockets are told and removed from the table first. */
+  private broadcast(gameId: string, kicked: KickedPlayer[]): void {
+    for (const socket of this.roomSockets(gameId)) {
+      const playerId = socket.data.playerId;
+      const kick = kicked.find((entry) => entry.playerId === playerId);
+      if (kick) {
+        void socket.leave(this.room(gameId));
+        socket.data.joinedGameId = undefined;
+        socket.emit('player-exited', { playerId, reason: kick.reason });
+        continue;
+      }
+      if (!playerId) continue;
+      try {
+        const snapshot = this.games.stateForPlayer(gameId, playerId);
+        socket.emit('game-state-sync', snapshot);
+        if (snapshot.phase === 'COMPLETE' && !snapshot.practiceMode) socket.emit('game-ended', snapshot);
+      } catch (error) {
+        socket.emit('error', this.fail(error));
+      }
+    }
+    for (const { playerId } of kicked) this.offline.delete(`${gameId}:${playerId}`);
+  }
+
+  private limit(limiter: RateLimiter, client: ClientSocket): void {
+    if (!limiter.allow(client.id)) throw new HttpException('Too many requests; slow down', HttpStatus.TOO_MANY_REQUESTS);
+  }
+
+  private room(gameId: string): string {
+    return `game:${gameId}`;
+  }
+
+  private roomSockets(gameId: string): ClientSocket[] {
+    const ids = this.server.sockets.adapter.rooms.get(this.room(gameId)) ?? new Set<string>();
+    return [...ids]
+      .map((id) => this.server.sockets.sockets.get(id))
+      .filter((socket): socket is ClientSocket => socket !== undefined);
+  }
+
+  /** Maps an error to a safe, stable acknowledgement. Unexpected errors are logged and never echoed. */
+  private fail(error: unknown, actionId?: string): FailureAck {
+    if (error instanceof HttpException) {
+      const status = error.getStatus();
+      const code = error.message === 'Stale game revision' ? 'STALE_REVISION' : ERROR_CODES[status] ?? 'ERROR';
+      return { success: false, code, message: error.message, ...(actionId ? { actionId } : {}) };
+    }
+    this.logger.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    return { success: false, code: 'INTERNAL', message: 'Unexpected server error', ...(actionId ? { actionId } : {}) };
   }
 
   private requirePlayer(client: ClientSocket): string {

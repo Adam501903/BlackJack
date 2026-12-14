@@ -43,6 +43,7 @@ class PlayerView {
     required this.chips,
     required this.betPlaced,
     required this.netPoints,
+    this.roundNet = 0,
     this.ready = false,
     this.out,
   });
@@ -53,6 +54,9 @@ class PlayerView {
   final int chips;
   final bool betPlaced;
   final int netPoints;
+
+  /// Chips won or lost in the current hand only (netPoints covers the whole game).
+  final int roundNet;
   final bool ready;
 
   /// 'busted' or 'left' once the player is out of a multiplayer game.
@@ -67,6 +71,9 @@ class PlayerView {
         chips: _int(json['chips']),
         betPlaced: _bool(json['betPlaced']),
         netPoints: _int(json['netPoints']),
+        roundNet: json['roundNet'] == null
+            ? _int(json['netPoints'])
+            : _int(json['roundNet']),
         ready: json['ready'] == true,
         out: json['out'] as String?,
       );
@@ -113,6 +120,8 @@ class GameSnapshot {
     this.gameOver = false,
     this.winnerId,
     this.ownerId,
+    this.turnDeadlineMs,
+    this.offlinePlayerIds = const [],
   });
 
   final String gameId;
@@ -133,6 +142,12 @@ class GameSnapshot {
 
   /// The lobby owner, for games started from a lobby; null otherwise.
   final String? ownerId;
+
+  /// Server epoch ms when the players the table is waiting on time out for inactivity.
+  final int? turnDeadlineMs;
+
+  /// Players whose connection dropped, as of joining (later changes arrive as presence events).
+  final List<String> offlinePlayerIds;
 
   PlayerView? get self =>
       players.where((player) => player.id == selfPlayerId).firstOrNull;
@@ -171,6 +186,11 @@ class GameSnapshot {
       gameOver: json['gameOver'] == true,
       winnerId: json['winnerId'] as String?,
       ownerId: json['ownerId'] as String?,
+      turnDeadlineMs:
+          json['turnDeadlineMs'] == null ? null : _int(json['turnDeadlineMs']),
+      offlinePlayerIds: json['offlinePlayerIds'] == null
+          ? const []
+          : _strings(json['offlinePlayerIds']),
     );
   }
 }

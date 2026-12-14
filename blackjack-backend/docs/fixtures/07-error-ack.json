@@ -1,0 +1,6 @@
+{
+  "success": false,
+  "code": "STALE_REVISION",
+  "message": "Stale game revision",
+  "actionId": "client-action-0001"
+}

@@ -7,7 +7,10 @@ import 'reflect-metadata';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { io } from 'socket.io-client';
-import { AppModule } from '../dist/app.module';
+// Compiled by `npm test` into dist-test/ (Nest DI needs tsc's decorator metadata), never into dist/, which a
+// running `npm run start:dev` serves from.
+import { AppModule } from '../dist-test/app.module';
+import { signInternalRequest } from '../src/platform/platform.client';
 
 describe('HTTP and Socket.IO integration', () => {
   let app: INestApplication | undefined;
@@ -195,4 +198,148 @@ describe('HTTP and Socket.IO integration', () => {
       bob.disconnect();
     }
   });
+
+  it('acknowledges every rejected request with a safe error code', async () => {
+    const created = await fetch(`${origin}/api/dev/games`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: 'err-owner', name: 'Owner' }),
+    });
+    const { data } = await created.json() as { data: { gameId: string } };
+    const owner = io(origin, { transports: ['websocket'], auth: { token: 'dev:err-owner' }, forceNew: true });
+    const stranger = io(origin, { transports: ['websocket'], auth: { token: 'dev:err-stranger' }, forceNew: true });
+    try {
+      await Promise.all([once(owner, 'connect'), once(stranger, 'connect')]);
+      const ack = (socket: typeof owner, event: string, body: unknown) =>
+        socket.timeout(2000).emitWithAck(event, body) as Promise<{ success?: boolean; code?: string; actionId?: string }>;
+
+      assert.deepEqual(await ack(stranger, 'join-game', { gameId: data.gameId, playerId: 'err-stranger' }), {
+        success: false, code: 'FORBIDDEN', message: 'Player is not part of this match',
+      });
+      assert.equal((await ack(stranger, 'join-game', { gameId: 'missing', playerId: 'err-stranger' })).code, 'NOT_FOUND');
+      assert.equal((await ack(stranger, 'join-game', { gameId: data.gameId, playerId: 'err-owner' })).code, 'UNAUTHORIZED');
+      assert.equal((await ack(stranger, 'place-bet', { amount: 100, actionId: 'nojoin_001', expectedRevision: 0 })).code, 'UNAUTHORIZED');
+
+      await ack(owner, 'join-game', { gameId: data.gameId, playerId: 'err-owner' });
+      assert.equal((await ack(owner, 'place-bet', { amount: 'lots' })).code, 'INVALID_REQUEST');
+      const stale = await ack(owner, 'game-action', { type: 'hit', actionId: 'stale_0001', expectedRevision: 99 });
+      assert.equal(stale.code, 'STALE_REVISION');
+      assert.equal(stale.actionId, 'stale_0001');
+      assert.equal((await ack(owner, 'place-bet', { amount: 100, actionId: 'okbet_0001', expectedRevision: 0 })).success, true);
+    } finally {
+      owner.close();
+      stranger.close();
+    }
+  });
+
+  it('tells the table when a player disconnects and reconnects', async () => {
+    const post = (path: string, body: unknown) => fetch(`${origin}/api/dev/lobbies${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }).then((response) => response.json() as Promise<{ id: string; gameId?: string }>);
+    const lobby = await post('', { playerId: 'pres-a', name: 'A', maxPlayers: 2 });
+    await post(`/${lobby.id}/join`, { playerId: 'pres-b', name: 'B' });
+    const { gameId } = await post(`/${lobby.id}/start`, { playerId: 'pres-a' });
+    const connect = async (id: string) => {
+      const socket = io(origin, { transports: ['websocket'], auth: { token: `dev:${id}` }, forceNew: true });
+      await once(socket, 'connect');
+      return { socket, snapshot: await socket.emitWithAck('join-game', { gameId, playerId: id }) as { offlinePlayerIds: string[] } };
+    };
+    const a = await connect('pres-a');
+    let b = await connect('pres-b');
+    try {
+      const disconnected = once(a.socket, 'player-disconnected');
+      b.socket.close();
+      assert.deepEqual((await disconnected)[0], { playerId: 'pres-b' });
+      const lateJoiner = await connect('pres-a');
+      assert.deepEqual(lateJoiner.snapshot.offlinePlayerIds, ['pres-b']);
+      lateJoiner.socket.close();
+
+      const reconnected = once(a.socket, 'player-reconnected');
+      b = await connect('pres-b');
+      assert.deepEqual((await reconnected)[0], { playerId: 'pres-b' });
+    } finally {
+      a.socket.close();
+      b.socket.close();
+    }
+  });
+
+  it('rate-limits a socket that floods commands', async () => {
+    const created = await fetch(`${origin}/api/dev/games`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ playerId: 'flooder', name: 'Flooder' }),
+    });
+    const { data } = await created.json() as { data: { gameId: string } };
+    const socket = io(origin, { transports: ['websocket'], auth: { token: 'dev:flooder' }, forceNew: true });
+    try {
+      await once(socket, 'connect');
+      await socket.emitWithAck('join-game', { gameId: data.gameId, playerId: 'flooder' });
+      const replies = await Promise.all(Array.from({ length: 45 }, (_, index) =>
+        socket.emitWithAck('game-action', { type: 'hit', actionId: `flood_${index}_x`, expectedRevision: 0 }) as Promise<{ code?: string }>));
+      const limited = replies.filter((reply) => reply.code === 'RATE_LIMITED').length;
+      assert.equal(limited, 5, 'the first 40 commands in 10 s are processed, the rest refused');
+    } finally {
+      socket.close();
+    }
+  });
+
+  it('plays a full two-client platform match over sockets, with one player reconnecting midgame', async () => {
+    type Snapshot = { revision: number; phase: string; currentPlayerId?: string; players: { id: string; chips: number }[] };
+    const { payload, headers } = signInternalRequest({
+      matchId: 424242,
+      players: [{ id: 'e2e-alice', name: 'Alice' }, { id: 'e2e-bob', name: 'Bob' }],
+    }, 'gateway-test-secret');
+    const initialized = await fetch(`${origin}/api/games/initialize`, { method: 'POST', headers, body: payload });
+    assert.equal(initialized.status, 201);
+    const { data } = await initialized.json() as { data: { gameId: string } };
+
+    const latest = new Map<string, Snapshot>();
+    const ended = new Set<string>();
+    const connect = async (id: string, event: 'join-game' | 'reconnect-game') => {
+      const socket = io(origin, { transports: ['websocket'], auth: { token: `dev:${id}` }, forceNew: true });
+      socket.on('game-state-sync', (snapshot: Snapshot) => latest.set(id, snapshot));
+      socket.on('game-ended', () => ended.add(id));
+      await once(socket, 'connect');
+      latest.set(id, await socket.emitWithAck(event, { gameId: data.gameId, playerId: id }) as Snapshot);
+      return socket;
+    };
+    const alice = await connect('e2e-alice', 'join-game');
+    let bob = await connect('e2e-bob', 'join-game');
+    const sockets = () => ({ 'e2e-alice': alice, 'e2e-bob': bob }) as Record<string, typeof alice>;
+    try {
+      await alice.emitWithAck('place-bet', { amount: 100, actionId: 'e2e_bet_alice', expectedRevision: 0 });
+
+      // Bob drops midgame; Alice is told, and Bob's reconnect gets the current table, not a stale one.
+      const dropped = once(alice, 'player-disconnected');
+      bob.close();
+      assert.deepEqual((await dropped)[0], { playerId: 'e2e-bob' });
+      const back = once(alice, 'player-reconnected');
+      bob = await connect('e2e-bob', 'reconnect-game');
+      await back;
+      assert.equal(latest.get('e2e-bob')!.revision, latest.get('e2e-alice')!.revision);
+
+      await bob.emitWithAck('place-bet', { amount: 100, actionId: 'e2e_bet_bob01', expectedRevision: 0 });
+      for (let turn = 0; turn < 20; turn += 1) {
+        const state = latest.get('e2e-alice')!;
+        if (state.phase !== 'PLAYING') break;
+        const reply = await sockets()[state.currentPlayerId!].emitWithAck('game-action', {
+          type: 'stand', actionId: `e2e_stand_${state.revision}`, expectedRevision: state.revision,
+        }) as { success: boolean };
+        assert.equal(reply.success, true);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const [aliceView, bobView] = [latest.get('e2e-alice')!, latest.get('e2e-bob')!];
+      assert.equal(aliceView.phase, 'COMPLETE');
+      assert.equal(bobView.revision, aliceView.revision, 'both clients end on the same authoritative revision');
+      assert.deepEqual(bobView.players.map((player) => player.chips), aliceView.players.map((player) => player.chips));
+      assert.deepEqual([...ended].sort(), ['e2e-alice', 'e2e-bob'], 'both clients are told the match ended');
+    } finally {
+      alice.close();
+      bob.close();
+    }
+  });
 });
+
