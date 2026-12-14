@@ -321,5 +321,37 @@ describe('Blackjack rules', () => {
     assert.deepEqual(view.players.map((player) => player.roundNet), [50, -50, -50]);
     assert.deepEqual(view.players.map((player) => player.netPoints), [-50, -150, 50], 'netPoints still totals the game');
   });
+
+  it('opens a second shuffled deck only once the first is used up', () => {
+    // Only 5 cards left: the deal takes 4, the first hit takes the 5th, the next hit needs a new deck.
+    const game = onePlayerGame([card('5'), card('2'), card('9'), card('7'), card('3')]);
+    placeBet(game, 'alice', 100);
+    act(game, 'alice', 'hit');
+    assert.deepEqual(game.players[0].hands[0].cards.map((dealt) => dealt.rank), ['5', '2', '3'], 'the first deck is used first');
+    assert.equal(game.deck.length, 0);
+    act(game, 'alice', 'hit');
+    assert.equal(game.players[0].hands[0].cards.length, 4);
+    assert.equal(game.deck.length, 51, 'a full second deck was opened and one card drawn from it');
+  });
+
+  it('never repeats a card while the first deck lasts', () => {
+    // Five players split and hit as long as they can; every card dealt from the first deck must be unique.
+    const game = createGame({
+      gameId: 'long-hand',
+      matchId: 9,
+      players: ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id, name: id })),
+    });
+    for (const player of game.players) placeBet(game, player.id, 100);
+    const seen = () => [
+      ...game.players.flatMap((player) => player.hands.flatMap((hand) => hand.cards)),
+      ...game.dealer.cards,
+    ].map((dealt) => `${dealt.rank}-${dealt.suit}`);
+    while (game.phase === 'PLAYING' && game.deck.length > 0) {
+      const current = game.players[game.currentSeat].id;
+      const actions = legalActions(game, current);
+      act(game, current, actions.includes('split') ? 'split' : 'hit');
+      if (game.deck.length > 0) assert.equal(new Set(seen()).size, seen().length, 'no duplicates from a single deck');
+    }
+  });
 });
 

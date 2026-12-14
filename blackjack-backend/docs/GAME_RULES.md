@@ -3,7 +3,7 @@
 - **Slug / display name:** `blackjack` / Blackjack.
 - **Rulebook source and variant:** common American casino Blackjack conventions, documented as a practice game rather than an offer to gamble.
 - **Players:** 1–5 human players at one shared table; one server-controlled dealer. No human-vs-human card comparison.
-- **Deck:** one standard 52-card deck, shuffled by the backend with cryptographic randomness. No jokers.
+- **Deck:** each hand starts from one standard 52-card deck, shuffled by the backend with cryptographic randomness, so no card repeats. No jokers. If a long hand (up to 5 players, splits and many hits) uses all 52 cards, a second freshly shuffled deck is opened for the rest of that hand; only then can a card appear twice. The next hand starts again from a single new deck.
 - **Setup:** each player starts with 1,000 table-only practice chips. Each chooses an even wager from 10–500. Cards are dealt in seat order, then two to the dealer; only the dealer up-card is visible while player actions are pending.
 - **Actions:** hit, stand, double on the initial two cards, and split equal ranks. Splits are limited to four hands. Split aces receive one card each and then stand; aces may not be resplit. A 21 after a split is not a natural Blackjack. No surrender, insurance, side bets, or card counting features are exposed.
 - **Dealer:** checks for a natural Blackjack before player decisions. Dealer hits soft 17 and stands on hard 17 or higher.

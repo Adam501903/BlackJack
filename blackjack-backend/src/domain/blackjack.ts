@@ -256,10 +256,13 @@ export function restartPractice(state: GameState, playerId: string): void {
   state.revision += 1;
 }
 
+/**
+ * Every hand starts from one shuffled 52-card deck, so no card repeats. Only if a long hand (many players, splits
+ * and hits) uses all of it is a second freshly shuffled deck opened; from then on a card can appear twice.
+ */
 function draw(state: GameState): Card {
-  const card = state.deck.pop();
-  if (!card) throw new Error('DECK_EXHAUSTED');
-  return card;
+  if (state.deck.length === 0) state.deck = createShuffledDeck();
+  return state.deck.pop()!;
 }
 
 function finishHand(hand: Hand): void {
