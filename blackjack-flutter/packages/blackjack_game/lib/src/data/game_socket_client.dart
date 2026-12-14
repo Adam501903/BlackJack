@@ -9,7 +9,7 @@ import '../models/action_id.dart';
 class GameSocketClient {
   GameSocketClient({
     required this.launch,
-    required this.token,
+    required this.getToken,
     required this.onSnapshot,
     required this.onStatus,
     required this.onError,
@@ -19,7 +19,8 @@ class GameSocketClient {
   });
 
   final GameLaunchConfig launch;
-  final String token;
+  /// Asked on every (re)connect, so an expired Firebase token is replaced instead of reused.
+  final Future<String?> Function({bool forceRefresh}) getToken;
   final void Function(GameSnapshot snapshot) onSnapshot;
   final void Function(bool connected) onStatus;
   final void Function(String message) onError;
@@ -31,19 +32,29 @@ class GameSocketClient {
   final void Function(String reason) onKicked;
   final void Function(String playerId, bool online) onPresence;
   io.Socket? _socket;
+  bool _forceRefresh = false;
+  bool _authRetried = false;
 
   void connect() {
     final socket = io.io(
       launch.backendOrigin.toString(),
       io.OptionBuilder()
           .setTransports(['websocket', 'polling'])
-          .setAuth({'token': token})
+          .setAuthFn((send) {
+            final force = _forceRefresh;
+            _forceRefresh = false;
+            getToken(forceRefresh: force).then(
+              (token) => send({'token': token ?? ''}),
+              onError: (Object _) => send({'token': ''}),
+            );
+          })
           .enableForceNew()
           .enableReconnection()
           .build(),
     );
     _socket = socket;
     socket.onConnect((_) {
+      _authRetried = false;
       onStatus(true);
       socket.emitWithAck(
         'join-game',
@@ -84,6 +95,13 @@ class GameSocketClient {
     });
     socket.on('error', (dynamic data) {
       final message = data is Map ? data['message'] : null;
+      // The server refused the handshake token: retry once with a force-refreshed one.
+      if (message == 'Unauthorized' && !_authRetried) {
+        _authRetried = true;
+        _forceRefresh = true;
+        socket.connect();
+        return;
+      }
       onError(message is String
           ? message
           : 'The game server rejected the request.');

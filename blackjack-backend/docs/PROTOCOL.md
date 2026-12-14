@@ -4,6 +4,10 @@ The backend uses NestJS HTTP and Socket.IO on the default namespace and `/socket
 
 All commands are validated on the server. `actionId` is unique per game/player and replaying the same ID with a different payload is rejected. Every command carries `expectedRevision`, but it is only enforced for turn actions (see the lobby games section). A successful transition increments the revision once. Socket snapshots are full, player-specific projections.
 
+**Command envelope (adapter note):** socket commands do not repeat `gameId` and `playerId`, unlike the guide's proposed envelope. The player is the verified token identity, and the game is the one the socket joined with `join-game`; a command before `join-game` is refused with `UNAUTHORIZED`. HTTP commands take the game from the path and the player from the bearer token. The success ack is the guide's `{success:true, actionId, revision}`. A reused `actionId` with the same payload returns the recorded revision.
+
+**Token refresh:** the Flutter client asks the host for a token on every (re)connect. If the handshake is refused as `Unauthorized`, it retries once with `getIdToken(forceRefresh: true)` before showing an error.
+
 Routes marked **Development only** (`/api/dev/...`) refuse every request unless `NODE_ENV` is not `production` and `DEV_AUTH_ENABLED=true`. They exist so the standalone app can be tested with several players. ElBat7a must not call them: the platform owns lobbies and launches games only through `POST /api/games/initialize`.
 
 | Direction | Name/path | Request / response |

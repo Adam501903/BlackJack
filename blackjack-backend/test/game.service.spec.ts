@@ -3,7 +3,7 @@ import { describe, it, mock } from 'node:test';
 import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
 import { RateLimiter } from '../src/common/rate-limiter';
 import { Card, GameState } from '../src/domain/blackjack';
-import { GameService, KickedPlayer } from '../src/game/game.service';
+import { FINISHED_GAME_RETENTION_MS, GameService, KickedPlayer } from '../src/game/game.service';
 
 const card = (rank: Card['rank']): Card => ({ rank, suit: 'spades' });
 
@@ -82,6 +82,21 @@ describe('GameService', () => {
     service.delete(data.gameId);
     service.delete(data.gameId);
     assert.deepEqual(service.status(data.gameId), { success: true, rejoinable: false, gameEnded: true });
+  });
+
+  it('drops finished games only after the retention period, and never games still in play', () => {
+    const service = new GameService();
+    const finished = service.initialize({ ...request, matchId: 51 }).data.gameId;
+    const live = service.initialize({ ...request, matchId: 52 }).data.gameId;
+    service.abandon(finished, 'alice', 'ABANDON');
+    const endedAt = Date.now();
+    service.dropFinishedGames(endedAt + FINISHED_GAME_RETENTION_MS - 1000);
+    assert.equal(service.status(finished).rejoinable, false);
+    assert.doesNotThrow(() => service.stateForPlayer(finished, 'alice'));
+    service.dropFinishedGames(endedAt + FINISHED_GAME_RETENTION_MS + 1000);
+    assert.throws(() => service.stateForPlayer(finished, 'alice'));
+    assert.equal(service.status(live).rejoinable, true);
+    service.delete(live);
   });
 
   it('lists public lobbies, admits players up to capacity, and starts for the owner', () => {

@@ -31,7 +31,11 @@ class BlackjackScreen extends StatefulWidget {
 
 class _BlackjackScreenState extends State<BlackjackScreen> {
   late final GameController _controller;
-  bool _arabic = false;
+  /// Follows the host's locale until the player uses the in-game language toggle.
+  bool? _arabicOverride;
+  bool get _arabic =>
+      _arabicOverride ??
+      Localizations.maybeLocaleOf(context)?.languageCode == 'ar';
   int _selectedBet = 100;
   bool _spectating = false;
   late final Timer _countdown;
@@ -262,7 +266,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
             ),
           ),
           TextButton(
-            onPressed: () => setState(() => _arabic = !_arabic),
+            onPressed: () => setState(() => _arabicOverride = !_arabic),
             style: TextButton.styleFrom(foregroundColor: _gold),
             child: Text(_arabic ? 'EN' : 'عربي'),
           ),

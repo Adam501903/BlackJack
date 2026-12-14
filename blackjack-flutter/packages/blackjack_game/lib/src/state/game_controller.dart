@@ -55,7 +55,7 @@ class GameController extends ChangeNotifier {
       _client?.dispose();
       _client = GameSocketClient(
         launch: launch,
-        token: token,
+        getToken: host.getIdToken,
         onSnapshot: _acceptSnapshot,
         onStatus: (connected) {
           connectionPhase = connected

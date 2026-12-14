@@ -41,7 +41,7 @@ The game is a shared dealer table for 1–5 players. It implements single-deck A
 CI (`.github/workflows/ci.yml`) runs all of this on every push and pull request. Locally:
 
 ```sh
-cd blackjack-backend && npm run build && npm test     # rules, service, sockets, two-client e2e, platform reporting, fixtures
+cd blackjack-backend && npm run lint && npm run build && npm test     # rules, service, sockets, two-client e2e, platform reporting, fixtures
 cd ../blackjack-flutter/packages/blackjack_game && flutter analyze && flutter test
 cd ../../app && flutter analyze && flutter test && flutter build web
 cd ../example_host && flutter analyze && flutter test && flutter build web

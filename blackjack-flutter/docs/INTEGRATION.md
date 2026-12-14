@@ -21,7 +21,7 @@ BlackjackScreen(
 )
 ```
 
-Implement `GameHost.getIdToken` with the host's Firebase ID token, `buildAvatar` with the platform avatar widget, `onGameFinished` to release/refresh host session state, and leave/return hooks for navigation. Pass the launch URL and values received from the platform; do not hardcode a production URL or numeric game type ID. The backend refuses client-supplied identity that does not match the verified Firebase UID.
+Implement `GameHost.getIdToken` with the host's Firebase ID token (`User.getIdToken(forceRefresh)`; it is called on every reconnect and with `forceRefresh: true` after an auth rejection), `buildAvatar` with the platform avatar widget, `onGameFinished` to release/refresh host session state, and leave/return hooks for navigation. Pass the launch URL and values received from the platform; do not hardcode a production URL or numeric game type ID. The backend refuses client-supplied identity that does not match the verified Firebase UID.
 
 The inactivity limit is set by the ElBat7a **backend**, not by the Flutter embed: pass `gameConfig: { "turnTimeoutSeconds": N }` (10–300, default 30) in the signed `initialize` request. The screen shows the countdown from the snapshot's `turnDeadlineMs`. It also shows:
 
@@ -37,7 +37,7 @@ All of these lead back through `GameHost.onReturnToLobby`.
 
 ## UI and assets
 
-The table takes visual direction from the dark El-Bat7a loading screen and its red accent, without copying its logo or fonts. Cards are rendered using the [`playing_cards`](https://github.com/bedardjo/playing_cards) Flutter package's default 52-card face and back design, with the backend rank/suit mapped into that package's card model. The dependency is licensed under Apache-2.0; its default card artwork is bundled by the package and attributed upstream to Wikimedia Commons. Felt and table layout remain native Flutter widgets. The game supports English and Arabic text direction within the screen, and keeps the practice-chip disclaimer visible in both locales.
+The table takes visual direction from the dark El-Bat7a loading screen and its red accent, without copying its logo or fonts. Cards are rendered using the [`playing_cards`](https://github.com/bedardjo/playing_cards) Flutter package's default 52-card face and back design, with the backend rank/suit mapped into that package's card model. The dependency and its bundled card artwork are licensed under Apache-2.0; the artwork's upstream source is not stated by the package (see `THIRD_PARTY_NOTICES.md`). Felt and table layout remain native Flutter widgets. The game supports English and Arabic (right-to-left). It follows the host's locale (`Localizations.localeOf`: `ar` gives Arabic, anything else English), and the in-game language button only overrides that for the current screen. The practice-chip disclaimer stays visible in both. The module plays no sound and uses no gameplay animations, so there is no mute or reduced-motion setting to honor yet. Licenses: see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
 
 No card artwork is copied into this repository; Flutter loads the package's declared assets. Platform matches remain one hand per match. Spectating, real-money/platform currency, and rankings are not exposed.
 

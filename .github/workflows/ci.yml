@@ -24,6 +24,8 @@ jobs:
           cache: npm
           cache-dependency-path: blackjack-backend/package-lock.json
       - run: npm ci
+      - name: Lint
+        run: npm run lint
       - name: Type-check and build
         run: npm run build
       - name: Tests (rules, service, sockets, platform reporting, protocol fixtures)

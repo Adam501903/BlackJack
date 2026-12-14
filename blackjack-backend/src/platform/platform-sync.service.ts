@@ -21,12 +21,11 @@ interface DeliveryJob {
   path: string;
   /** Frozen when the job is created; every retry resends exactly this. */
   body: object;
-  status: 'pending' | 'delivered' | 'exhausted';
+  status: 'pending' | 'exhausted';
   attempts: number;
   nextAttemptAt: number;
   lastError?: string;
   createdAt: number;
-  deliveredAt?: number;
 }
 
 export type MatchResult = { userUid: string; result: 'win' | 'lose' | 'draw'; score: number; placement: number };
@@ -54,7 +53,9 @@ export class PlatformSyncService implements OnApplicationBootstrap, BeforeApplic
   private readonly logger = new Logger(PlatformSyncService.name);
   private readonly config: PlatformConfig;
   private readonly client?: PlatformClient;
-  private readonly jobs: DeliveryJob[] = [];
+  /** Pending and exhausted jobs only; delivered ones are counted and dropped so memory stays bounded. */
+  private jobs: DeliveryJob[] = [];
+  private deliveredCount = 0;
   /** Games whose final outcome was already frozen and queued, so it is never settled twice. */
   private readonly settled = new Set<string>();
   private heartbeat?: NodeJS.Timeout;
@@ -112,7 +113,7 @@ export class PlatformSyncService implements OnApplicationBootstrap, BeforeApplic
       enabled: this.enabled,
       pending: this.jobs.filter((job) => job.status === 'pending').map(view),
       exhausted: this.jobs.filter((job) => job.status === 'exhausted').map(view),
-      delivered: this.jobs.filter((job) => job.status === 'delivered').length,
+      delivered: this.deliveredCount,
     };
   }
 
@@ -210,9 +211,8 @@ export class PlatformSyncService implements OnApplicationBootstrap, BeforeApplic
     const result = await this.client!.post(job.path, job.body, `${job.gameId}:${job.step}:${job.id}`);
     const valid = result.ok && (job.step !== 'match-finish' || this.isMatchFinishResponse(result.body));
     if (valid) {
-      job.status = 'delivered';
-      job.deliveredAt = Date.now();
-      delete job.lastError;
+      this.jobs = this.jobs.filter((candidate) => candidate !== job);
+      this.deliveredCount += 1;
       return;
     }
     job.lastError = result.ok ? 'Unexpected response shape (expected { message, match })' : result.error;

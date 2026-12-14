@@ -52,10 +52,10 @@ flutter:
   orientation: responsive portrait and landscape
   locales: [en, ar]
   host_adapter: docs/INTEGRATION.md in blackjack-flutter
-  asset_manifest: none in this repository; card faces/backs come from the playing_cards package's declared assets (Apache-2.0)
+  asset_manifest: THIRD_PARTY_NOTICES.md (no assets in this repository; card faces/backs come from the playing_cards package, Apache-2.0)
   dependency_setup: packages/blackjack_game/pubspec.yaml and app/pubspec.yaml
 verification:
-  test_report: CI (.github/workflows/ci.yml) runs npm run build + npm test, and flutter analyze/test/build web for the package, app and example_host
+  test_report: CI (.github/workflows/ci.yml) runs npm run lint + npm run build + npm test, and flutter analyze/test/build web for the package, app and example_host
   two_client_demo: automated in test/gateway.spec.ts (signed initialize, two socket clients play a full match, one reconnects midgame); manual steps in README.md
   embedded_host_demo: blackjack-flutter/example_host (own theme, navigation and GameHost adapter; flutter test / flutter run)
   known_limitations:
@@ -67,7 +67,6 @@ verification:
     - the report outbox is in memory, so undelivered reports are lost on restart
     - no stats submission (practice only)
     - elimination mode, ready-up and rematch exist only in the development lobby
-    - no rate limiting (including on the development lobby's 4-digit passcodes)
     - web was built and tested; native platform builds need verification
 ```
 

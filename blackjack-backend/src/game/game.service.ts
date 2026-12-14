@@ -60,6 +60,8 @@ export interface PlatformGameSummary {
 export type GameChangeListener = (gameId: string, kicked: KickedPlayer[]) => void;
 
 const TURN_TIMEOUT_LIMITS_SECONDS = { min: 10, max: 300 };
+/** Finished games stay readable (end screen, internal-status, rematch) this long, then are dropped from memory. */
+export const FINISHED_GAME_RETENTION_MS = 60 * 60 * 1000;
 
 @Injectable()
 export class GameService implements BeforeApplicationShutdown {
@@ -98,6 +100,7 @@ export class GameService implements BeforeApplicationShutdown {
       if (existing.fingerprint !== fingerprint) throw new ConflictException('Match was initialized with a different roster');
       return { success: true, data: { gameId: existing.gameId, matchId: input.matchId } };
     }
+    this.dropFinishedGames(Date.now());
     const gameId = randomUUID();
     const game = createGame({
       gameId,
@@ -373,8 +376,20 @@ export class GameService implements BeforeApplicationShutdown {
     this.matchGames.delete(game.matchId);
     clearTimeout(this.timers.get(gameId));
     this.timers.delete(gameId);
+    this.cancelledGames.delete(gameId);
     for (const key of this.actions.keys()) {
       if (key.startsWith(`${gameId}:`)) this.actions.delete(key);
+    }
+  }
+
+  /**
+   * Runs on each new game, so memory stays bounded by recent traffic. Only games nobody is due to act in are
+   * dropped; a dropped game then reads as ended (internal-status) or not found (players), as after a restart.
+   */
+  dropFinishedGames(now: number): void {
+    for (const game of [...this.games.values()]) {
+      const idle = game.phase === 'COMPLETE' && game.deadlineMs === undefined && game.endedAt !== undefined;
+      if (idle && now - game.endedAt! > FINISHED_GAME_RETENTION_MS) this.delete(game.gameId);
     }
   }
 
