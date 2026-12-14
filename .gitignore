@@ -1,0 +1,15 @@
+# Node/Nest backend
+blackjack-backend/node_modules/
+blackjack-backend/dist/
+blackjack-backend/.env
+blackjack-backend/coverage/
+
+# Flutter/Dart generated files
+**/.dart_tool/
+**/build/
+**/.flutter-plugins
+**/.flutter-plugins-dependencies
+**/.packages
+**/pubspec_overrides.yaml
+blackjack-flutter/packages/blackjack_game/pubspec.lock
+**/.idea/
