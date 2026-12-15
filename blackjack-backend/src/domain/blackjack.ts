@@ -397,9 +397,14 @@ export function playersDueToAct(state: GameState): string[] {
 /**
  * Restart the deadline when the wait changes: every move in PLAYING (only the current player acts), and each new
  * betting or ready-up phase. Other players' bets or ready-ups do not extend an idle player's deadline.
+ *
+ * A practice table that started with one player has no deadline: nobody else is waiting. Players who leave stay in
+ * `players`, so a table that started with more keeps its deadline. One-player platform matches keep it too, or an
+ * abandoned one would hold its ElBat7a session open forever.
  */
 export function refreshDeadline(state: GameState, now: number, extraMs = 0): void {
-  if (playersDueToAct(state).length === 0) {
+  const soloPractice = state.practiceMode && state.players.length === 1;
+  if (soloPractice || playersDueToAct(state).length === 0) {
     delete state.deadlineMs;
     delete state.deadlineKey;
     return;

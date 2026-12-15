@@ -69,6 +69,7 @@ The backend owns the deadline. Snapshots carry `turnDeadlineMs` (absolute server
   - `BETTING`: every active player who hasn't bet.
   - `PLAYING`: the current player.
   - `COMPLETE` (lobby games only): every active player who hasn't pressed Continue.
+- **Never due:** a practice table that started with one player (solo against the dealer) has no limit, and its snapshots carry no `turnDeadlineMs`. A table that started with more players keeps the limit even when one is left, and so do one-player platform matches, so an abandoned one still ends and releases its session.
 - **Limit:** `turnTimeoutSeconds`, default 30. A new game's first deadline gets 30 s extra so players can load the table.
 - **Reset:** the deadline restarts on every move in `PLAYING` and at the start of each betting or ready-up phase. Other players acting does not extend an idle player's deadline.
 - **On expiry, lobby (elimination) games:** each idle player is kicked exactly like `leave-game` (`player-exited` with `AFK_KICK`). If that leaves one player, the game ends and they win; they are not kicked too.

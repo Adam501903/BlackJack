@@ -279,6 +279,28 @@ describe('Blackjack rules', () => {
     assert.deepEqual(projectForPlayer(game, 'b').players.map((player) => player.id), ['b'], 'a and c were kicked');
   });
 
+  it('never times out a practice table that started with one player, but still times everyone else', () => {
+    const start = (ids: string[], practiceMode: boolean, elimination: boolean) => {
+      const game = createGame({ gameId: 'g', matchId: 9, players: ids.map((id) => ({ id, name: id })), practiceMode, elimination });
+      refreshDeadline(game, 0);
+      return game;
+    };
+    for (const elimination of [true, false]) {
+      const solo = start(['a'], true, elimination);
+      assert.equal(solo.deadlineMs, undefined);
+      assert.deepEqual(expireTurn(solo, Number.MAX_SAFE_INTEGER), []);
+      placeBet(solo, 'a', 100);
+      refreshDeadline(solo, 0);
+      assert.equal(solo.deadlineMs, undefined, 'nor once the hand is dealt');
+    }
+    assert.equal(start(['a'], false, false).deadlineMs, 30_000, 'one-player platform matches keep the timer');
+
+    const shrunk = start(['a', 'b', 'c'], true, true);
+    leaveGame(shrunk, 'c');
+    refreshDeadline(shrunk, 0);
+    assert.equal(shrunk.deadlineMs, 30_000, 'a table that started with more players keeps it');
+  });
+
   it('ends the game instead of kicking the last player when everyone idles', () => {
     const game = table();
     refreshDeadline(game, 0);

@@ -5,7 +5,7 @@ This workspace contains two independent projects following [GAME_DEVELOPMENT_GUI
 - [blackjack-backend/](./blackjack-backend/): authoritative NestJS rules service and Socket.IO transport.
 - [blackjack-flutter/](./blackjack-flutter/): embeddable Flutter game package, standalone development app, and a minimal second host ([example_host/](./blackjack-flutter/example_host/)) proving the package embeds without the standalone app.
 
-The game is a shared dealer table for 1–5 players. It implements single-deck American Blackjack, hits soft 17, 3:2 natural Blackjack, hit/stand/double/split, and split aces. Platform matches are one deal each and report their lifecycle to ElBat7a. Development-lobby tables are multi-hand elimination games, and players are removed after an inactivity timeout (30 s by default, configurable by ElBat7a). See `blackjack-backend/docs/GAME_RULES.md`. Practice chips are not platform currency, cash, or prizes.
+The game is a shared dealer table for 1–5 players. It implements single-deck American Blackjack, hits soft 17, 3:2 natural Blackjack, hit/stand/double/split, and split aces. Platform matches are one deal each and report their lifecycle to ElBat7a. Development-lobby tables are multi-hand elimination games, and players are removed after an inactivity timeout (30 s by default, configurable by ElBat7a; none when a player starts alone against the dealer). See `blackjack-backend/docs/GAME_RULES.md`. Practice chips are not platform currency, cash, or prizes.
 
 > **Disclaimer:** ElBat7a does not encourage gambling. Any chips won are for in-game play only and have no real-world monetary value.
 

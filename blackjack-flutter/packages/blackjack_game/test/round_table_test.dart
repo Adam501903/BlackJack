@@ -102,6 +102,26 @@ void main() {
       expect(find.text('7/17'), findsOneWidget);
       expect(find.text('21'), findsOneWidget);
       expect(find.text('25 BUST'), findsOneWidget);
+      // Player 3 split: both hands are fully inside the seat.
+      final seat = tester.getRect(find.byKey(const ValueKey('seat-p3')));
+      for (final score in ['17', '11']) {
+        final badge = find.descendant(
+            of: find.byKey(const ValueKey('seat-p3')),
+            matching: find.text(score));
+        expect(tester.getRect(badge).right, lessThan(seat.right));
+      }
+      // Everyone's bet is on the felt, clear of every other bet and of your seat.
+      final bets = [
+        for (var seat = 1; seat <= 5; seat++)
+          tester.getRect(find.byKey(ValueKey('wager-p$seat')))
+      ];
+      final yourName = tester.getRect(find.text('Player 1 · YOU'));
+      for (final (index, bet) in bets.indexed) {
+        expect(bet.bottom, lessThan(yourName.top));
+        for (final other in bets.skip(index + 1)) {
+          expect(bet.overlaps(other), isFalse);
+        }
+      }
       // You (Player 1) sit at the bottom. Play goes anticlockwise: Player 2 and 3 act after you and sit up the
       // right side; Player 5 and 4 act before you and sit on the left.
       Offset at(String name) => tester.getCenter(find.text(name));

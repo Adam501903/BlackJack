@@ -5,11 +5,14 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:playing_cards/playing_cards.dart' as playing_cards;
 
+import '../audio/table_sounds.dart';
 import '../host/game_host.dart';
 import '../models/card_view.dart';
 import '../models/game_launch_config.dart';
 import '../models/game_snapshot.dart';
+import '../models/player_chips.dart';
 import '../state/game_controller.dart';
+import '../widgets/chip_stacks.dart';
 
 class BlackjackScreen extends StatefulWidget {
   const BlackjackScreen({
@@ -31,11 +34,14 @@ class BlackjackScreen extends StatefulWidget {
 
 class _BlackjackScreenState extends State<BlackjackScreen> {
   late final GameController _controller;
-  /// Follows the host's locale until the player uses the in-game language toggle.
-  bool? _arabicOverride;
-  bool get _arabic =>
-      _arabicOverride ??
-      Localizations.maybeLocaleOf(context)?.languageCode == 'ar';
+  final _sounds = TableSounds();
+  late bool _soundOn = widget.launch.soundEnabled;
+
+  /// The last snapshot whose sounds and chip moves were handled.
+  GameSnapshot? _heard;
+
+  /// Each player's actual chips, by player ID.
+  final Map<String, PlayerChips> _chips = {};
   int _selectedBet = 100;
   bool _spectating = false;
   late final Timer _countdown;
@@ -52,7 +58,9 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     final injected = widget.controller;
     _controller = (injected ??
         GameController(launch: widget.launch, host: widget.host))
-      ..addListener(_refresh);
+      ..addListener(_onTableChanged);
+    _heard = _controller.snapshot;
+    if (_heard case final snapshot?) _moveChips(snapshot);
     if (injected == null) _controller.connect();
     // Repaint the AFK countdown each second while the table is waiting on someone.
     _countdown = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -63,9 +71,20 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
   @override
   void dispose() {
     _countdown.cancel();
-    _controller.removeListener(_refresh);
+    _controller.removeListener(_onTableChanged);
+    _sounds.dispose();
     if (widget.controller == null) _controller.dispose();
     super.dispose();
+  }
+
+  void _onTableChanged() {
+    final snapshot = _controller.snapshot;
+    if (snapshot != null && !identical(snapshot, _heard)) {
+      _moveChips(snapshot);
+      if (_soundOn) _sounds.play(soundCues(_heard, snapshot));
+      _heard = snapshot;
+    }
+    _refresh();
   }
 
   void _refresh() {
@@ -94,6 +113,8 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       'double': 'DOUBLE',
       'split': 'SPLIT',
       'leave': 'Leave table',
+      'mute': 'Mute sounds',
+      'unmute': 'Turn sounds on',
       'retry': 'Try again',
       'disclaimer':
           'ElBat7a does not encourage gambling. Any chips won are for in-game play only and have no real-world monetary value.',
@@ -130,70 +151,14 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       'readyWaiting': 'READY · WAITING FOR PLAYERS',
       'ready': 'Ready',
     };
-    const arabic = {
-      'table': 'طاولة البلاك جاك',
-      'practice': 'جولة تدريبية',
-      'dealer': 'الموزّع',
-      'you': 'أنت',
-      'chips': 'رقائق تدريبية',
-      'bet': 'اختر رهانك',
-      'placeBet': 'تأكيد الرهان',
-      'yourTurn': 'دورك الآن',
-      'waiting': 'في انتظار بقية اللاعبين',
-      'connect': 'جارٍ الاتصال بالطاولة…',
-      'reconnecting': 'جارٍ إعادة الاتصال… يدك محفوظة.',
-      'finished': 'انتهت الجولة',
-      'continue': 'متابعة',
-      'restart': 'إعادة اللعب',
-      'broke': 'لا توجد رقائق كافية للرهان',
-      'hit': 'اسحب',
-      'stand': 'توقف',
-      'double': 'ضاعف',
-      'split': 'اقسم',
-      'leave': 'مغادرة الطاولة',
-      'retry': 'أعد المحاولة',
-      'disclaimer':
-          'البطحة لا تشجّع على القمار. الرقائق المربوحة داخل اللعبة فقط ولا قيمة مالية حقيقية لها.',
-      'dealerTurn': 'دور الموزّع',
-      'error': 'اتصال الطاولة',
-      'round': 'طاولة تدريبية',
-      'bustedOut': 'نفدت رقائقك. شاهد بقية اللعبة أو غادر الغرفة.',
-      'gameOver': 'انتهت اللعبة',
-      'outBusted': 'خارج',
-      'outLeft': 'غادر',
-      'winnerIs': 'الفائز هو',
-      'winnerYou': 'أنت!',
-      'theDealer': 'الموزّع',
-      'restartGame': 'إعادة اللعب',
-      'readyUp': 'جاهز',
-      'leaveTable': 'مغادرة الطاولة',
-      'offline': 'غير متصل',
-      'kickedAfk': 'تمت إزالتك من الطاولة بسبب عدم النشاط.',
-      'kickedLeft': 'لقد غادرت الطاولة.',
-      'back': 'رجوع',
-      'playOrder': 'ترتيب اللعب',
-      'bust': 'تجاوز',
-      'betLabel': 'الرهان',
-      'result.Win': 'فوز',
-      'result.Lose': 'خسارة',
-      'result.Push': 'تعادل',
-      'result.Bust': 'تجاوز',
-      'result.Blackjack': 'بلاك جاك',
-      'result.Dealer blackjack': 'بلاك جاك للموزّع',
-      'spectate': 'المشاهدة كمتفرج',
-      'spectating': 'نفدت رقائقك وأنت تشاهد بقية اللعبة.',
-      'leaveLobby': 'مغادرة الغرفة',
-      'readyWaiting': 'جاهز · في انتظار اللاعبين',
-      'ready': 'جاهز',
-    };
-    return (_arabic ? arabic : english)[key] ?? key;
+    return english[key] ?? key;
   }
 
   @override
   Widget build(BuildContext context) {
     final snapshot = _controller.snapshot;
     return Directionality(
-      textDirection: _arabic ? TextDirection.rtl : TextDirection.ltr,
+      textDirection: TextDirection.ltr,
       child: Scaffold(
         backgroundColor: _background,
         body: SafeArea(
@@ -265,10 +230,12 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
               ],
             ),
           ),
-          TextButton(
-            onPressed: () => setState(() => _arabicOverride = !_arabic),
-            style: TextButton.styleFrom(foregroundColor: _gold),
-            child: Text(_arabic ? 'EN' : 'عربي'),
+          IconButton(
+            tooltip: _text(_soundOn ? 'mute' : 'unmute'),
+            onPressed: () => setState(() => _soundOn = !_soundOn),
+            icon: Icon(
+                _soundOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                color: _gold),
           ),
           IconButton(
             tooltip: _text('leave'),
@@ -416,7 +383,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
 
   // The table is laid out at this logical size and scaled down to fit, so seats never overlap on small screens.
   static const _tableSize = Size(620, 560);
-  static const _seatSize = Size(156, 156);
+  static const _seatSize = Size(156, 176);
   static const _dealerSize = Size(210, 150);
 
   /// Round table with the dealer at the top and this player always at the bottom. Play goes anticlockwise:
@@ -497,16 +464,102 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
               ),
               for (var index = 0; index < players.length; index++)
                 Positioned(
+                  key: ValueKey('seat-${players[index].id}'),
                   left: slot(index).dx - _seatSize.width / 2,
                   top: slot(index).dy - _seatSize.height / 2,
                   width: _seatSize.width,
                   height: _seatSize.height,
                   child: _seat(snapshot, players[index]),
                 ),
+              for (var index = 0; index < players.length; index++)
+                _wagerOnFelt(snapshot, players[index], slot(index), center),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  bool _isChoosing(GameSnapshot snapshot, PlayerView player) =>
+      snapshot.phase == 'BETTING' &&
+      player.id == widget.launch.viewerId &&
+      !player.betPlaced &&
+      player.out == null &&
+      _selectedBet <= player.chips;
+
+  int _wagered(GameSnapshot snapshot, PlayerView player) =>
+      snapshot.phase == 'COMPLETE'
+          ? 0
+          : player.hands.fold(0, (sum, hand) => sum + hand.wager);
+
+  void _moveChips(GameSnapshot snapshot) {
+    for (final player in snapshot.players) {
+      final wagered = _wagered(snapshot, player);
+      final chips = _chips[player.id];
+      chips == null
+          ? _chips[player.id] = PlayerChips(player.chips, wagered)
+          : chips.update(player.chips, wagered);
+    }
+  }
+
+  /// What to show on the felt and at the seat. A bet still being chosen is already taken out of the player's pile.
+  ({Chips felt, Chips seat}) _shownChips(
+      GameSnapshot snapshot, PlayerView player) {
+    final chips = _chips[player.id]!;
+    if (!_isChoosing(snapshot, player)) {
+      return (felt: chips.felt, seat: chips.seat);
+    }
+    final bet = takeChips(chips.seat, _selectedBet);
+    return (felt: bet.taken, seat: bet.left);
+  }
+
+  static const _wagerSize = Size(70, 52);
+
+  /// The player's chips in play, on the felt between their seat and the middle. They leave it when the hand is settled.
+  /// While this player is still choosing, their selected bet shows there faded.
+  Widget _wagerOnFelt(
+      GameSnapshot snapshot, PlayerView player, Offset seat, Offset center) {
+    final choosing = _isChoosing(snapshot, player);
+    final wager = choosing ? _selectedBet : _wagered(snapshot, player);
+    final side = (seat.dx - center.dx).abs() < 1
+        ? 0
+        : seat.dx > center.dx
+            ? 1
+            : -1;
+    final spot = side == 0
+        ? Offset(
+            seat.dx, seat.dy - _seatSize.height / 2 - _wagerSize.height / 2 - 4)
+        : Offset(
+            seat.dx - side * (_seatSize.width / 2 + _wagerSize.width / 2 + 4),
+            // The lower side seats are level with the top of yours, so their bets move up clear of it.
+            seat.dy > center.dy ? seat.dy - 36 : seat.dy);
+    return Positioned(
+      key: ValueKey('wager-${player.id}'),
+      left: spot.dx - _wagerSize.width / 2,
+      top: spot.dy - _wagerSize.height / 2,
+      width: _wagerSize.width,
+      height: _wagerSize.height,
+      child: wager == 0
+          ? const SizedBox.shrink()
+          : Opacity(
+              opacity: choosing ? 0.5 : 1,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Flexible(
+                      child: ChipStacks(
+                          chips: _shownChips(snapshot, player).felt,
+                          chipSize: 26)),
+                  const SizedBox(height: 2),
+                  Text('$wager',
+                      style: const TextStyle(
+                          color: _gold,
+                          fontSize: 11,
+                          height: 1.2,
+                          fontWeight: FontWeight.w800)),
+                ],
+              ),
+            ),
     );
   }
 
@@ -610,7 +663,15 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
                       color: _gold, fontWeight: FontWeight.w700, fontSize: 10)),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
+          SizedBox(
+            height: 18,
+            child: ChipStacks(
+                chips: _shownChips(snapshot, player).seat,
+                chipSize: 18,
+                sideways: true),
+          ),
+          const SizedBox(height: 4),
           Expanded(
             child: player.hands.isEmpty
                 ? Center(
@@ -620,52 +681,56 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
                           const TextStyle(color: Colors.white38, fontSize: 11),
                     ),
                   )
-                : ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: player.hands.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 5),
-                    itemBuilder: (context, handIndex) {
-                      final hand = player.hands[handIndex];
-                      final activeHand =
-                          isCurrent && snapshot.currentHandIndex == handIndex;
-                      return Container(
-                        padding: const EdgeInsets.fromLTRB(5, 3, 5, 2),
-                        decoration: BoxDecoration(
-                          color: activeHand
-                              ? const Color(0xFF263A33)
-                              : const Color(0xFF171D22),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Column(
-                          children: [
-                            Text('${_text('betLabel')} ${hand.wager}',
-                                style: const TextStyle(
-                                    color: _gold,
-                                    fontSize: 8,
-                                    fontWeight: FontWeight.w700)),
-                            const SizedBox(height: 2),
-                            _cardRow(hand.cards, cardHeight: 52, overlap: true),
-                            const SizedBox(height: 3),
-                            if (hand.cards.isNotEmpty)
-                              _scoreBadge(hand.total, hand.soft),
-                            if (hand.result != null)
-                              Text(
-                                // The server sends stable English result codes; show them in the player's language.
-                                _text('result.${hand.result}'),
-                                style: TextStyle(
-                                    color: hand.result == 'Win' ||
-                                            hand.result == 'Blackjack'
-                                        ? const Color(0xFF8DD3AA)
-                                        : hand.result == 'Push'
-                                            ? Colors.white70
-                                            : const Color(0xFFFF8790),
-                                    fontSize: 9,
-                                    fontWeight: FontWeight.w700),
-                              ),
-                          ],
-                        ),
-                      );
-                    },
+                // Every hand stays in view: after a split they shrink together when the seat is too narrow.
+                : FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.topLeft,
+                    child: Row(
+                      spacing: 5,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final (handIndex, hand) in player.hands.indexed)
+                          Container(
+                            padding: const EdgeInsets.fromLTRB(5, 3, 5, 2),
+                            decoration: BoxDecoration(
+                              color: isCurrent &&
+                                      snapshot.currentHandIndex == handIndex
+                                  ? const Color(0xFF263A33)
+                                  : const Color(0xFF171D22),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              children: [
+                                Text('${_text('betLabel')} ${hand.wager}',
+                                    style: const TextStyle(
+                                        color: _gold,
+                                        fontSize: 8,
+                                        fontWeight: FontWeight.w700)),
+                                const SizedBox(height: 2),
+                                _cardRow(hand.cards,
+                                    cardHeight: 52, overlap: true),
+                                const SizedBox(height: 3),
+                                if (hand.cards.isNotEmpty)
+                                  _scoreBadge(hand.total, hand.soft),
+                                if (hand.result != null)
+                                  Text(
+                                    // The server sends stable English result codes; map them to display text.
+                                    _text('result.${hand.result}'),
+                                    style: TextStyle(
+                                        color: hand.result == 'Win' ||
+                                                hand.result == 'Blackjack'
+                                            ? const Color(0xFF8DD3AA)
+                                            : hand.result == 'Push'
+                                                ? Colors.white70
+                                                : const Color(0xFFFF8790),
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
                   ),
           ),
         ],
@@ -1149,8 +1214,10 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
             children: [
               for (var index = 0; index < allCards.length; index++)
                 overlap && index > 0
-                    ? Transform.translate(
-                        offset: Offset(-20.0 * index, 0),
+                    // Takes up only the part that shows, and covers the card before it.
+                    ? Align(
+                        alignment: Alignment.centerRight,
+                        widthFactor: 0.47,
                         child: allCards[index],
                       )
                     : Padding(

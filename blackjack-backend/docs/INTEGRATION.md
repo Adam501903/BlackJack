@@ -50,9 +50,9 @@ flutter:
   test_command: cd app && flutter test
   supported_platforms: [web]
   orientation: responsive portrait and landscape
-  locales: [en, ar]
+  locales: [en]
   host_adapter: docs/INTEGRATION.md in blackjack-flutter
-  asset_manifest: THIRD_PARTY_NOTICES.md (no assets in this repository; card faces/backs come from the playing_cards package, Apache-2.0)
+  asset_manifest: THIRD_PARTY_NOTICES.md (own synthesized sounds in packages/blackjack_game/assets/blackjack; card faces/backs come from the playing_cards package, Apache-2.0)
   dependency_setup: packages/blackjack_game/pubspec.yaml and app/pubspec.yaml
 verification:
   test_report: CI (.github/workflows/ci.yml) runs npm run lint + npm run build + npm test, and flutter analyze/test/build web for the package, app and example_host
@@ -62,6 +62,7 @@ verification:
     - game type ID and production URLs await maintainer assignment
     - no database recovery, ranked results, or platform currency
     - spectator roster integration and platform lobby bot support are disabled
+    - English only; no Arabic/RTL text
     - AFK policy is per-turn only (no strike counting); a disconnected player keeps their seat until their turn times out
     - lifecycle reports are tested against the local stub only, not the real ElBat7a platform
     - the report outbox is in memory, so undelivered reports are lost on restart

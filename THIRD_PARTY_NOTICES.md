@@ -1,6 +1,6 @@
 # Asset and license inventory
 
-This repository contains no art, fonts, music, or sound files of its own. The table, felt, and chips are drawn with Flutter widgets. The rules text in `blackjack-backend/docs/GAME_RULES.md` is original and does not quote a rulebook.
+The only asset files in this repository are three sound effects (`blackjack-flutter/packages/blackjack_game/assets/blackjack/*.wav`). They are original, synthesized by `tool/generate_sounds.py` in that package without any samples. There is no art, font, or music file. The table, felt, and chips are drawn with Flutter widgets. The rules text in `blackjack-backend/docs/GAME_RULES.md` is original and does not quote a rulebook.
 
 The project's own license has not been chosen yet; agree on it with the ElBat7a maintainer before release.
 
@@ -9,6 +9,7 @@ The project's own license has not been chosen yet; agree on it with the ElBat7a 
 | Dependency | Version | License | What it provides |
 |---|---|---|---|
 | [`playing_cards`](https://pub.dev/packages/playing_cards) | 0.4.1+11 | Apache-2.0 | Card faces and backs (the package's `assets/card_imagery`) and the card widget |
+| [`audioplayers`](https://pub.dev/packages/audioplayers) | 6.8.1 | MIT | Sound playback |
 | [`socket_io_client`](https://pub.dev/packages/socket_io_client) | 2.0.3+1 | MIT | Socket.IO transport |
 | Flutter SDK, Material icons | per SDK | BSD-3-Clause / Apache-2.0 | Framework and icons |
 
