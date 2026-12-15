@@ -346,10 +346,11 @@ describe('Blackjack rules', () => {
 
   it('opens a second shuffled deck only once the first is used up', () => {
     // Only 5 cards left: the deal takes 4, the first hit takes the 5th, the next hit needs a new deck.
-    const game = onePlayerGame([card('5'), card('2'), card('9'), card('7'), card('3')]);
+    // That card is random, so the player holds 9: no card makes 21, which would end the hand and let the dealer draw.
+    const game = onePlayerGame([card('5'), card('2'), card('9'), card('7'), card('2')]);
     placeBet(game, 'alice', 100);
     act(game, 'alice', 'hit');
-    assert.deepEqual(game.players[0].hands[0].cards.map((dealt) => dealt.rank), ['5', '2', '3'], 'the first deck is used first');
+    assert.deepEqual(game.players[0].hands[0].cards.map((dealt) => dealt.rank), ['5', '2', '2'], 'the first deck is used first');
     assert.equal(game.deck.length, 0);
     act(game, 'alice', 'hit');
     assert.equal(game.players[0].hands[0].cards.length, 4);
