@@ -19,7 +19,7 @@ class GameController extends ChangeNotifier {
   ConnectionPhase connectionPhase = ConnectionPhase.connecting;
   String? errorMessage;
 
-  /// Set when the server removed this player: 'AFK_KICK' or 'ABANDON'.
+  /// Set when the server removed this player: they left, perhaps from another tab.
   String? kickedReason;
 
   /// False when the server refused the seat for good (not a member, game gone), so retrying cannot help.
@@ -87,12 +87,12 @@ class GameController extends ChangeNotifier {
     }
   }
 
-  void placeBet(int amount) {
+  void placeBet(int amount, Map<int, int> chips) {
     final current = snapshot;
     if (current == null || current.phase != 'BETTING') return;
     errorMessage = null;
     try {
-      _client?.placeBet(amount, current.revision);
+      _client?.placeBet(amount, chips, current.revision);
     } catch (error) {
       errorMessage = 'Could not place bet: $error';
     }
@@ -137,6 +137,15 @@ class GameController extends ChangeNotifier {
     }
     errorMessage = null;
     _client?.restartPractice(current.revision);
+    _notify();
+  }
+
+  /// Back from being suspended for inactivity.
+  void resume() {
+    final current = snapshot;
+    if (current == null || !(current.self?.suspended ?? false)) return;
+    errorMessage = null;
+    _client?.resume(current.revision);
     _notify();
   }
 

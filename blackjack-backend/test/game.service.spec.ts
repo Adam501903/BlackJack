@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
-import { BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, NotFoundException } from '@nestjs/common';
 import { RateLimiter } from '../src/common/rate-limiter';
 import { Card, GameState } from '../src/domain/blackjack';
 import { FINISHED_GAME_RETENTION_MS, GameService, KickedPlayer } from '../src/game/game.service';
@@ -276,7 +276,7 @@ describe('GameService', () => {
     );
   });
 
-  it('kicks an idle lobby player when the AFK timer fires and tells the listener', () => {
+  it('suspends an idle lobby player when the AFK timer fires, and lets them back in', () => {
     mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
     try {
       const service = new GameService();
@@ -292,12 +292,44 @@ describe('GameService', () => {
       mock.timers.tick(59_000);
       assert.equal(service.stateForPlayer(gameId, 'host').phase, 'BETTING', 'first deadline includes the 30 s connect grace');
       mock.timers.tick(1_100);
-      assert.deepEqual(changes.at(-1), [{ playerId: 'idle', reason: 'AFK_KICK' }]);
-      assert.throws(() => service.stateForPlayer(gameId, 'idle'), ForbiddenException);
-      assert.deepEqual(service.getLobby(lobby.id).players.map((player) => player.id), ['host', 'second']);
+      assert.deepEqual(changes.at(-1), [], 'the table is told, and nobody is removed');
+      assert.equal(service.stateForPlayer(gameId, 'idle').players[2].suspended, true);
+      assert.deepEqual(service.getLobby(lobby.id).players.map((player) => player.id), ['host', 'second', 'idle']);
       const state = service.stateForPlayer(gameId, 'host');
       assert.notEqual(state.phase, 'BETTING', 'the hand dealt without the idle player');
       if (state.phase === 'PLAYING') assert.equal(state.turnDeadlineMs, Date.now() + 30_000);
+      service.resume(gameId, 'idle', 'resume_idle_1', 0);
+      assert.equal(service.stateForPlayer(gameId, 'idle').players[2].suspended, undefined);
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('hands an away owner\'s lobby to a present player at game over, and drops a table everyone left idle', () => {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+    try {
+      const service = new GameService();
+      const games = (service as unknown as { games: Map<string, GameState> }).games;
+      const start = () => {
+        const lobby = service.createLobby('host', 'Host', 3);
+        for (const id of ['second', 'third']) service.joinLobby(lobby.id, id, id);
+        return { lobbyId: lobby.id, gameId: service.startLobby(lobby.id, 'host').gameId! };
+      };
+      const over = start();
+      games.get(over.gameId)!.players[0].suspendedAt = Date.now();
+      assert.equal(service.getLobby(over.lobbyId).ownerId, 'host', 'an away owner keeps the lobby during the game');
+      games.get(over.gameId)!.players[0].out = 'busted';
+      service.leave(over.gameId, 'third');
+      assert.equal(service.getLobby(over.lobbyId).status, 'ENDED');
+      assert.equal(service.getLobby(over.lobbyId).ownerId, 'second', 'someone present can restart');
+
+      const idle = start();
+      mock.timers.tick(60_100);
+      service.dropFinishedGames(Date.now() + FINISHED_GAME_RETENTION_MS - 1_000);
+      assert.equal(games.has(idle.gameId), true);
+      service.dropFinishedGames(Date.now() + FINISHED_GAME_RETENTION_MS + 1_000);
+      assert.equal(games.has(idle.gameId), false);
+      assert.throws(() => service.getLobby(idle.lobbyId), NotFoundException);
     } finally {
       mock.timers.reset();
     }

@@ -10,6 +10,11 @@ export interface Card {
   readonly rank: Rank;
 }
 
+/** How many chips of each value, e.g. `{ "25": 3, "5": 5 }`. */
+export type ChipCounts = Record<string, number>;
+
+const CHIP_VALUES: readonly string[] = ['500', '100', '25', '5', '1'];
+
 export interface Hand {
   cards: Card[];
   wager: number;
@@ -31,8 +36,12 @@ export interface Player {
   roundStartChips: number;
   /** Pressed continue after a finished hand; the next hand deals once every active player is ready. */
   ready: boolean;
+  /** The chips the player put down for their bet, so every client shows the same ones. Amounts never depend on it. */
+  betChips?: ChipCounts;
   /** Set once a multiplayer player can no longer play: busted (out of chips) or left. They may still spectate. */
   out?: 'busted' | 'left';
+  /** Epoch ms when an elimination player went idle. They keep their seat and chips but are skipped until they resume. */
+  suspendedAt?: number;
 }
 
 export interface GameState {
@@ -81,6 +90,8 @@ export interface PlayerView {
   readonly roundNet: number;
   readonly ready: boolean;
   readonly out?: 'busted' | 'left';
+  readonly suspended?: true;
+  readonly betChips?: ChipCounts;
 }
 
 export interface GameView {
@@ -220,6 +231,7 @@ function prepareNextRound(state: GameState): void {
   for (const player of state.players) {
     player.hands = [];
     player.betPlaced = false;
+    delete player.betChips;
     player.ready = false;
     player.roundStartChips = player.chips;
   }
@@ -232,9 +244,10 @@ export function continuePracticeRound(state: GameState, playerId: string): void 
   const player = state.players.find((seat) => seat.id === playerId);
   if (!player) throw new Error('NOT_A_PLAYER');
   if (player.out) throw new Error('ELIMINATED');
+  if (player.suspendedAt !== undefined) throw new Error('SUSPENDED');
   if (player.chips < 10) throw new Error('NOT_BROKE');
   player.ready = true;
-  if (activePlayers(state).every((seat) => seat.ready)) prepareNextRound(state);
+  advanceIfAllActed(state, Date.now());
   state.revision += 1;
 }
 
@@ -320,8 +333,55 @@ function finishRound(state: GameState, now: number): void {
   checkGameOver(state, now);
 }
 
+/** Players still in the game, including suspended ones. */
 function activePlayers(state: GameState): Player[] {
   return state.players.filter((player) => !player.out);
+}
+
+/** Active players who are dealt in and waited for. */
+function presentPlayers(state: GameState): Player[] {
+  return activePlayers(state).filter((player) => player.suspendedAt === undefined);
+}
+
+/** Deals once everyone present has bet, or opens betting once everyone present is ready. With nobody present the table pauses. */
+function advanceIfAllActed(state: GameState, now: number): void {
+  const present = presentPlayers(state);
+  if (present.length === 0) return;
+  if (state.phase === 'BETTING' && present.every((seat) => seat.betPlaced)) beginPlay(state, now);
+  else if (state.phase === 'COMPLETE' && present.every((seat) => seat.ready)) prepareNextRound(state);
+}
+
+/** When the last player went idle, if everyone still in the game is suspended; otherwise undefined. */
+export function pausedSince(state: GameState): number | undefined {
+  const active = activePlayers(state);
+  if (state.gameOver || active.length === 0 || presentPlayers(state).length > 0) return undefined;
+  return Math.max(...active.map((player) => player.suspendedAt!));
+}
+
+/** An idle player keeps their seat and chips; the table stops waiting for them. Unfinished hands stand. */
+function suspendPlayer(state: GameState, playerId: string, now: number): void {
+  const player = state.players.find((seat) => seat.id === playerId)!;
+  player.suspendedAt = now;
+  if (state.phase === 'PLAYING') {
+    for (const hand of player.hands) finishHand(hand);
+    nextHand(state);
+    settleAfterPlayers(state, now);
+  } else {
+    advanceIfAllActed(state, now);
+  }
+  state.revision += 1;
+}
+
+/** A suspended player is back. They are dealt in from the next bet. */
+export function resumeGame(state: GameState, playerId: string): void {
+  const player = state.players.find((seat) => seat.id === playerId);
+  if (!player) throw new Error('NOT_A_PLAYER');
+  if (player.out) throw new Error('ELIMINATED');
+  if (player.suspendedAt === undefined) return;
+  delete player.suspendedAt;
+  // Between hands the table now waits for them too, so they get a full deadline rather than what is left of this one.
+  if (state.phase !== 'PLAYING') delete state.deadlineKey;
+  state.revision += 1;
 }
 
 /** Between rounds, a multiplayer game ends once at most one player is still in; a solo game once its player is out. */
@@ -360,8 +420,7 @@ export function leaveGame(state: GameState, playerId: string, now = Date.now()):
       if (player.betPlaced) player.chips += player.hands[0].wager;
       player.hands = [];
       player.betPlaced = false;
-      const active = activePlayers(state);
-      if (active.length > 1 && active.every((seat) => seat.betPlaced)) beginPlay(state, now);
+      if (activePlayers(state).length > 1) advanceIfAllActed(state, now);
     } else if (state.phase === 'PLAYING') {
       for (const hand of player.hands) finishHand(hand);
       if (state.players[state.currentSeat] === player) {
@@ -369,18 +428,17 @@ export function leaveGame(state: GameState, playerId: string, now = Date.now()):
         settleAfterPlayers(state, now);
       }
     } else if (state.phase === 'COMPLETE') {
-      const active = activePlayers(state);
-      if (active.length > 1 && active.every((seat) => seat.ready)) prepareNextRound(state);
+      if (activePlayers(state).length > 1) advanceIfAllActed(state, now);
     }
     checkGameOver(state, now);
   }
   state.revision += 1;
 }
 
-/** Players the table is currently waiting on. Busted spectators and kicked players are never due. */
+/** Players the table is currently waiting on. Busted, suspended and departed players are never due. */
 export function playersDueToAct(state: GameState): string[] {
   if (state.gameOver) return [];
-  const active = activePlayers(state);
+  const active = presentPlayers(state);
   switch (state.phase) {
     case 'BETTING':
       // Outside elimination, a broke solo player must choose to restart, which is not a timed wait.
@@ -416,26 +474,20 @@ export function refreshDeadline(state: GameState, now: number, extraMs = 0): voi
 }
 
 /**
- * Apply the AFK policy once the deadline has passed. Elimination tables kick idle players exactly like Leave table.
+ * Apply the AFK policy once the deadline has passed. Elimination tables suspend idle players until they resume.
  * One-deal matches, where a leave cancels the match for everyone, act for them instead: minimum bet, or stand.
- * Returns the kicked player IDs.
  */
-export function expireTurn(state: GameState, now: number): string[] {
-  if (state.deadlineMs === undefined || now < state.deadlineMs) return [];
-  const kicked: string[] = [];
+export function expireTurn(state: GameState, now: number): void {
+  if (state.deadlineMs === undefined || now < state.deadlineMs) return;
   for (const playerId of playersDueToAct(state)) {
-    // Once kicks leave one player, the game is over and that player wins; they are not kicked as well.
-    if (state.gameOver) break;
     if (state.elimination) {
-      leaveGame(state, playerId, now);
-      kicked.push(playerId);
+      suspendPlayer(state, playerId, now);
     } else if (state.phase === 'BETTING') {
       placeBet(state, playerId, 10, now);
     } else if (state.phase === 'PLAYING' && state.players[state.currentSeat]?.id === playerId) {
       act(state, playerId, 'stand', now);
     }
   }
-  return kicked;
 }
 
 function settleAfterPlayers(state: GameState, now: number): void {
@@ -448,7 +500,7 @@ function settleAfterPlayers(state: GameState, now: number): void {
 }
 
 function beginPlay(state: GameState, now: number): void {
-  for (const player of activePlayers(state)) {
+  for (const player of presentPlayers(state)) {
     player.hands = [{ cards: [draw(state), draw(state)], wager: player.hands[0].wager, stood: false, doubled: false, split: false, splitAces: false }];
   }
   state.dealer.cards = [draw(state), draw(state)];
@@ -456,31 +508,47 @@ function beginPlay(state: GameState, now: number): void {
   state.currentHand = -1;
   const dealerNatural = handValue(state.dealer.cards).total === 21;
   if (dealerNatural) {
-    for (const player of activePlayers(state)) finishHand(player.hands[0]);
+    for (const player of presentPlayers(state)) finishHand(player.hands[0]);
     state.phase = 'DEALER';
     finishRound(state, now);
     return;
   }
-  for (const player of activePlayers(state)) {
+  for (const player of presentPlayers(state)) {
     if (isNatural(player.hands[0])) finishHand(player.hands[0]);
   }
   nextHand(state);
   settleAfterPlayers(state, now);
 }
 
-export function placeBet(state: GameState, playerId: string, amount: number, now = Date.now()): void {
+/** Client input: accepted only as known chips that add up to the bet. */
+function parseBetChips(chips: unknown, amount: number): ChipCounts {
+  if (typeof chips !== 'object' || chips === null || Array.isArray(chips)) throw new Error('INVALID_BET');
+  const entries = Object.entries(chips as Record<string, unknown>);
+  let total = 0;
+  for (const [value, count] of entries) {
+    if (!CHIP_VALUES.includes(value) || !Number.isInteger(count) || (count as number) < 1) throw new Error('INVALID_BET');
+    total += Number(value) * (count as number);
+  }
+  if (total !== amount) throw new Error('INVALID_BET');
+  return Object.fromEntries(entries) as ChipCounts;
+}
+
+export function placeBet(state: GameState, playerId: string, amount: number, now = Date.now(), chips?: unknown): void {
   if (state.phase !== 'BETTING') throw new Error('NOT_BETTING');
   const player = state.players.find((seat) => seat.id === playerId);
   if (!player) throw new Error('NOT_A_PLAYER');
   if (player.out) throw new Error('ELIMINATED');
+  if (player.suspendedAt !== undefined) throw new Error('SUSPENDED');
   if (player.betPlaced) throw new Error('BET_ALREADY_PLACED');
   if (!Number.isInteger(amount) || amount < 10 || amount > 500 || amount % 2 !== 0 || amount > player.chips) {
     throw new Error('INVALID_BET');
   }
+  const betChips = chips === undefined ? undefined : parseBetChips(chips, amount);
   player.chips -= amount;
   player.betPlaced = true;
+  if (betChips) player.betChips = betChips;
   player.hands = [{ cards: [], wager: amount, stood: false, doubled: false, split: false, splitAces: false }];
-  if (activePlayers(state).every((seat) => seat.betPlaced)) beginPlay(state, now);
+  advanceIfAllActed(state, now);
   state.revision += 1;
 }
 
@@ -578,6 +646,8 @@ export function projectForPlayer(state: GameState, playerId: string, now = Date.
       roundNet: player.chips - player.roundStartChips,
       ready: player.ready,
       ...(player.out ? { out: player.out } : {}),
+      ...(player.suspendedAt !== undefined && !player.out ? { suspended: true as const } : {}),
+      ...(player.betChips ? { betChips: player.betChips } : {}),
     })),
     dealer: {
       cards: dealerCards,
@@ -624,6 +694,8 @@ export function projectForSpectator(state: GameState, now = Date.now()): Omit<Ga
       roundNet: player.chips - player.roundStartChips,
       ready: player.ready,
       ...(player.out ? { out: player.out } : {}),
+      ...(player.suspendedAt !== undefined && !player.out ? { suspended: true as const } : {}),
+      ...(player.betChips ? { betChips: player.betChips } : {}),
     })),
     dealer: {
       cards: dealerCards,

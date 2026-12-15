@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
-import 'package:playing_cards/playing_cards.dart' as playing_cards;
 
 import '../audio/table_sounds.dart';
 import '../host/game_host.dart';
@@ -12,7 +11,10 @@ import '../models/game_launch_config.dart';
 import '../models/game_snapshot.dart';
 import '../models/player_chips.dart';
 import '../state/game_controller.dart';
+import '../widgets/bet_picker.dart';
 import '../widgets/chip_stacks.dart';
+import '../widgets/table_felt.dart';
+import '../widgets/table_motion.dart';
 
 class BlackjackScreen extends StatefulWidget {
   const BlackjackScreen({
@@ -42,15 +44,50 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
 
   /// Each player's actual chips, by player ID.
   final Map<String, PlayerChips> _chips = {};
-  int _selectedBet = 100;
+  int _wheelBet = 100;
+  bool _betByChips = false;
+
+  /// How long the current wait was when it was first seen, for the timer's bar.
+  ({int deadlineMs, int totalMs})? _wait;
   bool _spectating = false;
+
+  // Motion. The server sends whole tables, so what moved is worked out from one snapshot to the next.
+  final _canvasKey = GlobalKey();
+  final Map<String, GlobalKey> _cardKeys = {};
+
+  /// When each newly dealt card leaves the deck, by card ID.
+  final Map<String, int> _cardDelays = {};
+  final List<TableFlight> _flights = [];
+  final List<Timer> _motionTimers = [];
+
+  /// What each player has in the pot while chips are still on their way, by player ID.
+  final Map<String, Chips> _feltShown = {};
+
+  /// Places on the canvas, refreshed by each layout.
+  final Map<String, Offset> _pileSpots = {};
+  Offset _potSpot = Offset.zero;
+
+  /// Where the pot waits while this player is still choosing a bet below it.
+  Offset _potSpotWhileBetting = Offset.zero;
+  Offset _dealerSpot = Offset.zero;
+  Offset _pickerSpot = Offset.zero;
+  Offset _deckSpot = Offset.zero;
+  int _shuffles = 0;
+
+  /// Cards are still being dealt or the dealer is still drawing: results and choices wait.
+  bool _revealing = false;
+
+  /// The hand itself is being dealt, so its scores wait too.
+  bool _dealing = false;
+
+  /// The bets are still on their way to whoever won them.
+  bool _paying = false;
   late final Timer _countdown;
 
   static const _background = Color(0xFF090B0E);
-  static const _surface = Color(0xFF11161B);
-  static const _felt = Color(0xFF123D35);
   static const _red = Color(0xFFD52B3E);
   static const _gold = Color(0xFFE5BD76);
+  static const _green = Color(0xFF5BD68A);
 
   @override
   void initState() {
@@ -60,7 +97,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
         GameController(launch: widget.launch, host: widget.host))
       ..addListener(_onTableChanged);
     _heard = _controller.snapshot;
-    if (_heard case final snapshot?) _moveChips(snapshot);
+    if (_heard case final snapshot?) _follow(snapshot, null);
     if (injected == null) _controller.connect();
     // Repaint the AFK countdown each second while the table is waiting on someone.
     _countdown = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -69,8 +106,17 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    preloadCards(context);
+  }
+
+  @override
   void dispose() {
     _countdown.cancel();
+    for (final timer in _motionTimers) {
+      timer.cancel();
+    }
     _controller.removeListener(_onTableChanged);
     _sounds.dispose();
     if (widget.controller == null) _controller.dispose();
@@ -80,7 +126,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
   void _onTableChanged() {
     final snapshot = _controller.snapshot;
     if (snapshot != null && !identical(snapshot, _heard)) {
-      _moveChips(snapshot);
+      _follow(snapshot, _heard);
       if (_soundOn) _sounds.play(soundCues(_heard, snapshot));
       _heard = snapshot;
     }
@@ -93,18 +139,14 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
 
   String _text(String key) {
     const english = {
-      'table': 'THE TABLE',
-      'practice': 'PRACTICE HAND',
       'dealer': 'DEALER',
       'you': 'YOU',
-      'chips': 'PRACTICE CHIPS',
-      'bet': 'CHOOSE YOUR BET',
-      'placeBet': 'PLACE BET',
-      'yourTurn': 'YOUR TURN',
+      'bet': 'Place your bet',
+      'yourTurn': 'Your move',
       'waiting': 'Waiting for other players',
       'connect': 'Connecting to the table…',
       'reconnecting': 'Reconnecting… your hand is safe.',
-      'finished': 'HAND COMPLETE',
+      'finished': 'Hand complete',
       'continue': 'CONTINUE',
       'restart': 'RESTART',
       'broke': 'Not enough chips to bet',
@@ -120,7 +162,6 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
           'ElBat7a does not encourage gambling. Any chips won are for in-game play only and have no real-world monetary value.',
       'dealerTurn': 'Dealer turn',
       'error': 'Table connection',
-      'round': 'PRACTICE TABLE',
       'bustedOut':
           'You are out of chips. Watch the rest of the game or leave the lobby.',
       'gameOver': 'GAME OVER',
@@ -133,12 +174,14 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       'readyUp': 'READY',
       'leaveTable': 'LEAVE TABLE',
       'offline': 'OFFLINE',
-      'kickedAfk': 'You were removed from the table for inactivity.',
+      'away': 'AWAY',
+      'suspended':
+          'You were away, so your turns are being skipped. Your seat and chips are safe.',
+      'resume': 'RESUME PLAYING',
+      'everyone': 'Players',
       'kickedLeft': 'You left the table.',
       'back': 'BACK',
-      'playOrder': 'PLAY ORDER',
       'bust': 'BUST',
-      'betLabel': 'BET',
       'result.Win': 'Win',
       'result.Lose': 'Lose',
       'result.Push': 'Push',
@@ -180,6 +223,8 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
               ),
               if (snapshot != null &&
                   snapshot.gameOver &&
+                  !_revealing &&
+                  !_paying &&
                   _controller.kickedReason == null)
                 Positioned.fill(child: _gameOverPopup(snapshot)),
             ],
@@ -189,59 +234,123 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     );
   }
 
+  /// What is happening, whose clock is running, and the table's two buttons.
   Widget _header() {
+    final snapshot =
+        _controller.kickedReason == null ? _controller.snapshot : null;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 12, 18, 8),
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
       child: Row(
         children: [
-          Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(
-              color: _red.withValues(alpha: 0.13),
-              borderRadius: BorderRadius.circular(13),
-              border: Border.all(color: _red.withValues(alpha: 0.4)),
-            ),
-            child: const Icon(Icons.style_rounded, color: _red, size: 21),
-          ),
-          const SizedBox(width: 11),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            child: Text(
+              snapshot == null ? '' : _status(snapshot),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700),
+            ),
+          ),
+          if (snapshot != null) _timer(snapshot),
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                Text(
-                  _text('table'),
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 2,
-                  ),
+                IconButton(
+                  tooltip: _text(_soundOn ? 'mute' : 'unmute'),
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 40, height: 40),
+                  style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                  onPressed: () => setState(() => _soundOn = !_soundOn),
+                  icon: Icon(
+                      _soundOn
+                          ? Icons.volume_up_rounded
+                          : Icons.volume_off_rounded,
+                      color: _gold),
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  _text('round'),
-                  style: const TextStyle(
-                    color: Color(0xFF8A939B),
-                    fontSize: 10,
-                    letterSpacing: 1.4,
-                  ),
+                IconButton(
+                  tooltip: _text('leave'),
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 40, height: 40),
+                  style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                  onPressed: () => _controller.leave(),
+                  icon:
+                      const Icon(Icons.close_rounded, color: Color(0xFFADB4BA)),
                 ),
               ],
             ),
           ),
-          IconButton(
-            tooltip: _text(_soundOn ? 'mute' : 'unmute'),
-            onPressed: () => setState(() => _soundOn = !_soundOn),
-            icon: Icon(
-                _soundOn ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                color: _gold),
+        ],
+      ),
+    );
+  }
+
+  String _status(GameSnapshot snapshot) => switch (snapshot.phase) {
+        'COMPLETE' when _revealing => _text('dealerTurn'),
+        _ when snapshot.gameOver => _text('gameOver'),
+        _ when snapshot.self?.suspended ?? false => _text('away'),
+        'BETTING' when _canBet(snapshot) => _text('bet'),
+        'PLAYING' when snapshot.currentPlayerId == widget.launch.viewerId =>
+          _text('yourTurn'),
+        'BETTING' || 'PLAYING' => _text('waiting'),
+        'DEALER' => _text('dealerTurn'),
+        _ => _text('finished'),
+      };
+
+  Widget _timer(GameSnapshot snapshot) {
+    final seconds = snapshot.gameOver ? null : _controller.secondsToDeadline;
+    final total = _wait?.totalMs;
+    if (seconds == null || total == null || total <= 0) {
+      return const SizedBox.shrink();
+    }
+    final color = seconds <= 10 ? const Color(0xFFFF6B76) : _green;
+    // Betting and continuing are timed for everyone at once, so only a turn has a name.
+    final name = snapshot.players
+            .where((player) => player.id == snapshot.currentPlayerId)
+            .firstOrNull
+            ?.name ??
+        _text('everyone');
+    return Container(
+      key: const ValueKey('timer'),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.1),
+        borderRadius: BorderRadius.circular(30),
+        border: Border.all(color: color.withValues(alpha: 0.6)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 7,
+        children: [
+          Icon(Icons.timer_outlined, color: color, size: 16),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 72),
+            child: Text(name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700)),
           ),
-          IconButton(
-            tooltip: _text('leave'),
-            onPressed: () => _controller.leave(),
-            icon: const Icon(Icons.close_rounded, color: Color(0xFFADB4BA)),
+          SizedBox(
+            width: 34,
+            child: LinearProgressIndicator(
+              value: (seconds * 1000 / total).clamp(0.0, 1.0),
+              color: color,
+              backgroundColor: Colors.white12,
+              borderRadius: BorderRadius.circular(4),
+            ),
           ),
+          Text('${seconds}s',
+              style: TextStyle(
+                  color: color, fontSize: 14, fontWeight: FontWeight.w800)),
         ],
       ),
     );
@@ -296,9 +405,7 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
             const Icon(Icons.timer_off_outlined, color: _gold, size: 40),
             const SizedBox(height: 14),
             Text(
-              _text(_controller.kickedReason == 'AFK_KICK'
-                  ? 'kickedAfk'
-                  : 'kickedLeft'),
+              _text('kickedLeft'),
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70),
             ),
@@ -314,438 +421,711 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     );
   }
 
+  static const _seatSize = Size(204, 160);
+  static const _selfHeight = 190.0;
+  static const _deckHeight = 68.0;
+
+  /// The table fills the space it gets. It is laid out on a canvas of that shape but never smaller than the seats
+  /// need, then scaled to fit. Dealer at the top, this player at the bottom, and play goes anticlockwise: the players
+  /// who act after you sit up the right side, the players who act before you come down the left.
   Widget _table(GameSnapshot snapshot) {
-    final self = snapshot.self;
-    final selfHandIndex = snapshot.currentPlayerId == widget.launch.viewerId
-        ? snapshot.currentHandIndex
-        : null;
-    final currentHand = self != null &&
-            selfHandIndex != null &&
-            selfHandIndex < self.hands.length
-        ? self.hands[selfHandIndex]
-        : null;
-    final isYourTurn = snapshot.currentPlayerId == widget.launch.viewerId;
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        return SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 18),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-                minHeight: constraints.maxHeight > 26
-                    ? constraints.maxHeight - 26
-                    : 0),
-            child: Column(
-              children: [
-                _phasePill(snapshot),
-                const SizedBox(height: 10),
-                _roundTable(snapshot),
-                const SizedBox(height: 14),
-                _actionPanel(snapshot, self, currentHand, isYourTurn),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _phasePill(GameSnapshot snapshot) {
-    final label = switch (snapshot.phase) {
-      _ when snapshot.gameOver => _text('gameOver'),
-      'BETTING' => _text('bet'),
-      'PLAYING' when snapshot.currentPlayerId == widget.launch.viewerId =>
-        _text('yourTurn'),
-      'PLAYING' => _text('waiting'),
-      'DEALER' => _text('dealerTurn'),
-      _ => _text('finished'),
-    };
-    final secondsLeft =
-        snapshot.gameOver ? null : _controller.secondsToDeadline;
-    final pillText = secondsLeft == null ? label : '$label · ${secondsLeft}s';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: _gold.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(30),
-        border: Border.all(color: _gold.withValues(alpha: 0.25)),
-      ),
-      child: Text(
-        pillText,
-        style: const TextStyle(
-            color: _gold,
-            fontWeight: FontWeight.w700,
-            fontSize: 11,
-            letterSpacing: 1),
-      ),
-    );
-  }
-
-  // The table is laid out at this logical size and scaled down to fit, so seats never overlap on small screens.
-  static const _tableSize = Size(620, 560);
-  static const _seatSize = Size(156, 176);
-  static const _dealerSize = Size(210, 150);
-
-  /// Round table with the dealer at the top and this player always at the bottom. Play goes anticlockwise:
-  /// the players who act after you sit up the right side, the players who act before you come down the left.
-  Widget _roundTable(GameSnapshot snapshot) {
-    final players = snapshot.players;
-    final center = Offset(_tableSize.width / 2, _tableSize.height / 2);
-    final radiusX = _tableSize.width / 2 - _seatSize.width / 2 - 6;
-    final radiusY = _tableSize.height / 2 - _seatSize.height / 2 - 6;
-    final selfIndex = math.max(
-        0, players.indexWhere((player) => player.id == widget.launch.viewerId));
-    final afterYou = (players.length - 1) ~/ 2;
-    Offset slot(int index) {
-      // 0 = you, 1.. = after you in play order (wrapping around the seat list).
-      final offset = (index - selfIndex) % players.length;
-      // Seats are 60° apart; screen y points down, so a smaller angle is further anticlockwise.
-      final steps = offset <= afterYou ? offset : offset - players.length;
-      final angle = math.pi / 2 - steps * math.pi / 3;
-      return center +
-          Offset(radiusX * math.cos(angle), radiusY * math.sin(angle));
-    }
-
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: _tableSize.width),
-      child: FittedBox(
-        fit: BoxFit.scaleDown,
+    return LayoutBuilder(builder: (context, constraints) {
+      // On a very low screen the table scrolls instead of shrinking until it can't be read.
+      final space =
+          Size(constraints.maxWidth, math.max(constraints.maxHeight, 400));
+      final tall = space.width < space.height;
+      final scale = tall
+          ? math.min(space.width / 460, space.height / 900)
+          : math.min(space.width / 1000, space.height / 640);
+      final canvas = space / scale;
+      return SingleChildScrollView(
         child: SizedBox.fromSize(
-          size: _tableSize,
-          child: Stack(
-            children: [
-              Positioned.fill(
-                left: 52,
-                right: 52,
-                top: 62,
-                bottom: 62,
-                child: DecoratedBox(
-                  decoration: ShapeDecoration(
-                    shape: OvalBorder(
-                      side:
-                          BorderSide(color: const Color(0xFF6B4A2B), width: 14),
-                    ),
-                    gradient: const RadialGradient(
-                      colors: [Color(0xFF1B5A4B), _felt, Color(0xFF0B2B25)],
-                      stops: [0, 0.65, 1],
-                    ),
-                    shadows: [
-                      BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.45),
-                          blurRadius: 30,
-                          offset: const Offset(0, 14)),
-                    ],
-                  ),
-                ),
-              ),
-              Positioned(
-                left: center.dx - 60,
-                top: center.dy - 18,
-                width: 120,
-                child: Column(
-                  children: [
-                    Icon(Icons.rotate_left_rounded,
-                        color: Colors.white.withValues(alpha: 0.28), size: 22),
-                    Text(_text('playOrder'),
-                        style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.28),
-                            fontSize: 9,
-                            letterSpacing: 1.5,
-                            fontWeight: FontWeight.w700)),
-                  ],
-                ),
-              ),
-              Positioned(
-                left: center.dx - _dealerSize.width / 2,
-                top: 4,
-                width: _dealerSize.width,
-                height: _dealerSize.height,
-                child: _dealerSeat(snapshot),
-              ),
-              for (var index = 0; index < players.length; index++)
-                Positioned(
-                  key: ValueKey('seat-${players[index].id}'),
-                  left: slot(index).dx - _seatSize.width / 2,
-                  top: slot(index).dy - _seatSize.height / 2,
-                  width: _seatSize.width,
-                  height: _seatSize.height,
-                  child: _seat(snapshot, players[index]),
-                ),
-              for (var index = 0; index < players.length; index++)
-                _wagerOnFelt(snapshot, players[index], slot(index), center),
-            ],
+          size: space,
+          child: FittedBox(
+            fit: BoxFit.fill,
+            child: SizedBox.fromSize(
+                size: canvas, child: _layOut(snapshot, canvas, tall)),
           ),
         ),
-      ),
+      );
+    });
+  }
+
+  Widget _layOut(GameSnapshot snapshot, Size canvas, bool tall) {
+    final table = Rect.fromLTRB(24, TableFelt.endBay + 12, canvas.width - 24,
+        canvas.height - TableFelt.endBay - 12);
+    final center = canvas.width / 2;
+    final players = snapshot.players;
+    final selfIndex = math.max(
+        0, players.indexWhere((player) => player.id == widget.launch.viewerId));
+    final others = [
+      for (var offset = 1; offset < players.length; offset++)
+        players[(selfIndex + offset) % players.length]
+    ];
+    // Top to bottom on each side.
+    final afterYou = others.length ~/ 2;
+    final right = others.sublist(0, afterYou).reversed.toList();
+    final left = others.sublist(afterYou);
+    List<double> rows(int count) => switch (count) {
+          0 => const [],
+          1 => [canvas.height * (tall ? 0.38 : 0.45)],
+          _ => [
+              canvas.height * (tall ? 0.29 : 0.32),
+              canvas.height * (tall ? 0.49 : 0.65)
+            ],
+        };
+    final leftRows = rows(left.length);
+    final rightRows = rows(right.length);
+    final selfTop = canvas.height - _selfHeight - 24;
+    final choosing = _canBet(snapshot);
+
+    // In the middle, clear of the cards: between or below the side seats on a tall table.
+    _potSpot = Offset(
+        center,
+        canvas.height *
+            (!tall
+                ? 0.42
+                : left.length > 1
+                    ? 0.39
+                    : 0.52));
+    _potSpotWhileBetting = tall ? _potSpot : Offset(center, 200);
+    final potAt = choosing ? _potSpotWhileBetting : _potSpot;
+    _dealerSpot = Offset(center, 95);
+    _pickerSpot = Offset(center, canvas.height - 300);
+    _deckSpot = Offset(center + 162, 118);
+    for (final (side, rows, onLeft) in [
+      (left, leftRows, true),
+      (right, rightRows, false)
+    ]) {
+      for (final (index, player) in side.indexed) {
+        double x(double fromEdge) =>
+            onLeft ? fromEdge : canvas.width - fromEdge;
+        _pileSpots[player.id] = Offset(x(48), rows[index] + 50);
+      }
+    }
+    if (players.isNotEmpty) {
+      final you = players[selfIndex].id;
+      _pileSpots[you] = Offset(center + 165, table.bottom - 55);
+    }
+
+    return Stack(
+      key: _canvasKey,
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(
+          child: CustomPaint(
+              painter:
+                  TableFelt(table: table, left: leftRows, right: rightRows)),
+        ),
+        Positioned(
+          left: _deckSpot.dx - 24,
+          top: _deckSpot.dy - _deckHeight / 2,
+          child: CardDeck(height: _deckHeight, shuffles: _shuffles),
+        ),
+        Positioned(
+          left: center - 130,
+          top: 20,
+          width: 260,
+          height: 150,
+          child: _dealerSeat(snapshot),
+        ),
+        for (final (index, player) in left.indexed)
+          Positioned(
+            key: ValueKey('seat-${player.id}'),
+            left: 14,
+            top: leftRows[index] - _seatSize.height / 2,
+            width: _seatSize.width,
+            height: _seatSize.height,
+            child: _sideSeat(snapshot, player, onLeft: true),
+          ),
+        for (final (index, player) in right.indexed)
+          Positioned(
+            key: ValueKey('seat-${player.id}'),
+            right: 14,
+            top: rightRows[index] - _seatSize.height / 2,
+            width: _seatSize.width,
+            height: _seatSize.height,
+            child: _sideSeat(snapshot, player, onLeft: false),
+          ),
+        if (players.isNotEmpty) ...[
+          Positioned(
+            key: ValueKey('seat-${players[selfIndex].id}'),
+            left: center - 105,
+            top: selfTop,
+            width: 210,
+            height: _selfHeight,
+            child: _selfSeat(snapshot, players[selfIndex]),
+          ),
+          // Your pile, at your right hand.
+          Positioned(
+            key: const ValueKey('your-chips'),
+            left: center + 112,
+            top: table.bottom - 112,
+            width: math.min(170, table.right - center - 124),
+            height: 100,
+            child: _yourPile(snapshot, players[selfIndex]),
+          ),
+          if (!choosing)
+            Positioned(
+              // On a wide table your bet lies left of your cards, so the buttons can sit low, right above them.
+              left: tall ? center - 60 : center - 225,
+              top: tall ? selfTop - 56 : selfTop + 80,
+              width: 120,
+              height: 52,
+              child: _wager(players[selfIndex]),
+            ),
+        ],
+        AnimatedPositioned(
+          duration: const Duration(milliseconds: 400),
+          curve: Curves.easeInOutCubic,
+          left: potAt.dx - 90,
+          top: potAt.dy - 28,
+          width: 180,
+          height: 56,
+          child: _pot(snapshot),
+        ),
+        // Below the pot: betting, or the choices of the moment.
+        Positioned(
+          left: tall ? 34 : center - 260,
+          right: tall ? 34 : center - 260,
+          top: tall ? canvas.height * 0.49 + _seatSize.height / 2 + 2 : 232,
+          // No cards are dealt while you bet, so the picker can use their space, down to your pile.
+          bottom: choosing ? 162 : canvas.height - selfTop + (tall ? 60 : 8),
+          child: Align(
+            alignment: tall ? Alignment.center : Alignment.bottomCenter,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: tall ? 400 : 520),
+                  child: _controls(snapshot)),
+            ),
+          ),
+        ),
+        for (final flight in _flights)
+          FlightView(
+            key: ObjectKey(flight),
+            flight: flight,
+            onEnd: () {
+              if (!_flights.remove(flight)) return;
+              flight.onArrived?.call();
+              _refresh();
+            },
+          ),
+      ],
     );
   }
 
-  bool _isChoosing(GameSnapshot snapshot, PlayerView player) =>
-      snapshot.phase == 'BETTING' &&
-      player.id == widget.launch.viewerId &&
-      !player.betPlaced &&
-      player.out == null &&
-      _selectedBet <= player.chips;
+  /// This player still has to bet, and can.
+  bool _canBet(GameSnapshot snapshot) {
+    final self = snapshot.self;
+    return snapshot.phase == 'BETTING' &&
+        self != null &&
+        !self.betPlaced &&
+        !self.suspended &&
+        self.out == null &&
+        self.chips >= 10;
+  }
 
   int _wagered(GameSnapshot snapshot, PlayerView player) =>
       snapshot.phase == 'COMPLETE'
           ? 0
           : player.hands.fold(0, (sum, hand) => sum + hand.wager);
 
+  /// Takes in [snapshot], moving cards and chips from where they were in [before]. Nothing moves on joining.
+  void _follow(GameSnapshot snapshot, GameSnapshot? before) {
+    final deadline = snapshot.turnDeadlineMs;
+    if (deadline == null) {
+      _wait = null;
+    } else if (deadline != _wait?.deadlineMs) {
+      _wait = (deadlineMs: deadline, totalMs: deadline - snapshot.serverTimeMs);
+    }
+    final still = WidgetsBinding
+        .instance.platformDispatcher.accessibilityFeatures.disableAnimations;
+    if (before == null || still) {
+      _moveChips(snapshot);
+      return;
+    }
+    final settles = snapshot.phase == 'COMPLETE' && before.phase != 'COMPLETE';
+    // Others pressing Continue must not cut the payout short; anything else moves the game on.
+    if ((_revealing || _paying) &&
+        snapshot.phase == 'COMPLETE' &&
+        before.phase == 'COMPLETE') {
+      return;
+    }
+    if (_revealing || _paying) _finishMotion(before);
+
+    final hadCards = _hasCards(before);
+    if (hadCards && !_hasCards(snapshot)) _gatherCards();
+    final bets = {
+      for (final MapEntry(:key, :value) in _chips.entries) key: {...value.felt}
+    };
+    settles ? _moveChipsBeforePayout(snapshot) : _moveChips(snapshot);
+    for (final player in snapshot.players) {
+      _flyBet(player.id, bets[player.id] ?? const {},
+          choosing: _canBet(snapshot));
+    }
+
+    final lastLands = _dealNewCards(snapshot, before, settles: settles);
+    if (settles || (!hadCards && _hasCards(snapshot))) {
+      _revealing = true;
+      _dealing = !hadCards;
+      _after(lastLands, () {
+        _revealing = _dealing = false;
+        if (settles) _payOut(snapshot);
+      });
+    }
+  }
+
+  bool _hasCards(GameSnapshot snapshot) =>
+      snapshot.dealer.cards.isNotEmpty ||
+      snapshot.players
+          .any((player) => player.hands.any((hand) => hand.cards.isNotEmpty));
+
+  void _after(int milliseconds, VoidCallback then) {
+    _motionTimers.add(Timer(Duration(milliseconds: milliseconds), () {
+      if (mounted) setState(then);
+    }));
+  }
+
+  /// Puts everything still on its way where it was going.
+  void _finishMotion(GameSnapshot current) {
+    for (final timer in _motionTimers) {
+      timer.cancel();
+    }
+    _motionTimers.clear();
+    _flights.clear();
+    _feltShown.clear();
+    _moveChips(current);
+    _revealing = _dealing = _paying = false;
+  }
+
   void _moveChips(GameSnapshot snapshot) {
     for (final player in snapshot.players) {
-      final wagered = _wagered(snapshot, player);
-      final chips = _chips[player.id];
-      chips == null
-          ? _chips[player.id] = PlayerChips(player.chips, wagered)
-          : chips.update(player.chips, wagered);
+      _setChips(player, player.chips, _wagered(snapshot, player));
     }
   }
 
-  /// What to show on the felt and at the seat. A bet still being chosen is already taken out of the player's pile.
-  ({Chips felt, Chips seat}) _shownChips(
-      GameSnapshot snapshot, PlayerView player) {
-    final chips = _chips[player.id]!;
-    if (!_isChoosing(snapshot, player)) {
-      return (felt: chips.felt, seat: chips.seat);
-    }
-    final bet = takeChips(chips.seat, _selectedBet);
-    return (felt: bet.taken, seat: bet.left);
+  void _setChips(PlayerView player, int balance, int wagered) {
+    final placed = player.betChips;
+    // Doubling or splitting puts down the same chips again.
+    final bet = placed == null || worth(placed) == 0
+        ? null
+        : placed.map((value, count) =>
+            MapEntry(value, count * (wagered ~/ worth(placed))));
+    final chips = _chips[player.id];
+    chips == null
+        ? _chips[player.id] = PlayerChips(balance, wagered, bet: bet)
+        : chips.update(balance, wagered, bet: bet);
   }
 
-  static const _wagerSize = Size(70, 52);
+  /// What the player bet on the finished hand, and what of it (and won on top) comes back to them.
+  ({int bet, int returned}) _payout(PlayerView player) {
+    final bet = player.hands.fold(0, (sum, hand) => sum + hand.wager);
+    return (bet: bet, returned: bet == 0 ? 0 : bet + player.roundNet);
+  }
 
-  /// The player's chips in play, on the felt between their seat and the middle. They leave it when the hand is settled.
-  /// While this player is still choosing, their selected bet shows there faded.
-  Widget _wagerOnFelt(
-      GameSnapshot snapshot, PlayerView player, Offset seat, Offset center) {
-    final choosing = _isChoosing(snapshot, player);
-    final wager = choosing ? _selectedBet : _wagered(snapshot, player);
-    final side = (seat.dx - center.dx).abs() < 1
-        ? 0
-        : seat.dx > center.dx
-            ? 1
-            : -1;
-    final spot = side == 0
-        ? Offset(
-            seat.dx, seat.dy - _seatSize.height / 2 - _wagerSize.height / 2 - 4)
-        : Offset(
-            seat.dx - side * (_seatSize.width / 2 + _wagerSize.width / 2 + 4),
-            // The lower side seats are level with the top of yours, so their bets move up clear of it.
-            seat.dy > center.dy ? seat.dy - 36 : seat.dy);
-    return Positioned(
+  /// The snapshot of a finished hand is already paid out. Until the cards are shown, the bets stay on the felt.
+  void _moveChipsBeforePayout(GameSnapshot snapshot) {
+    for (final player in snapshot.players) {
+      final (:bet, :returned) = _payout(player);
+      _setChips(player, player.chips - returned, bet);
+    }
+  }
+
+  void _flyBet(String playerId, Chips before, {required bool choosing}) {
+    final felt = _chips[playerId]!.felt;
+    final added = worth(felt) - worth(before);
+    final from = playerId == widget.launch.viewerId && before.isEmpty
+        ? _pickerSpot
+        : _pileSpots[playerId];
+    if (added <= 0 || from == null) return;
+    _feltShown[playerId] = before;
+    final moved = minusChips(felt, before);
+    _flights.add(TableFlight(
+      from: from,
+      to: choosing ? _potSpotWhileBetting : _potSpot,
+      flyMs: 400,
+      build: (_) => ChipStacks(chips: moved, chipSize: 24),
+      onArrived: () => _feltShown.remove(playerId),
+    ));
+  }
+
+  /// The pot goes straight to the winners, with the dealer taking what was lost.
+  void _payOut(GameSnapshot snapshot) {
+    const flyMs = 750;
+    void share(Offset to, Chips chips) => _flights.add(TableFlight(
+          from: _potSpot,
+          to: to,
+          flyMs: flyMs,
+          toScale: 0.8,
+          build: (_) => ChipStacks(chips: chips, chipSize: 30),
+        ));
+    var lost = <int, int>{};
+    for (final player in snapshot.players) {
+      final (:bet, :returned) = _payout(player);
+      final pile = _pileSpots[player.id];
+      if (bet == 0 || pile == null) continue;
+      _feltShown[player.id] = const {};
+      // Their own chips come back, with the winnings on top.
+      final back = takeChips(_chips[player.id]!.felt, math.min(bet, returned));
+      if (returned > 0) {
+        share(
+            pile, plusChips(back.taken, chipsFor(math.max(0, returned - bet))));
+      }
+      lost = plusChips(lost, back.left);
+    }
+    if (lost.isNotEmpty) share(_dealerSpot, lost);
+    _paying = true;
+    if (_soundOn) _sounds.play({SoundCue.chips});
+    _after(flyMs, () => _finishMotion(snapshot));
+  }
+
+  static String _cardId(String owner, int hand, int index, CardView? card) =>
+      '$owner/$hand/$index/${card == null ? 'back' : '${card.rank}${card.suit}'}';
+
+  /// Times the cards that were not on the table before, and returns when the last one lies still.
+  int _dealNewCards(GameSnapshot snapshot, GameSnapshot before,
+      {required bool settles}) {
+    const stepMs = 130, dealerStepMs = 600;
+    final deal = !_hasCards(before) && _hasCards(snapshot);
+    // One card each, then the dealer, then the second cards.
+    final seats = snapshot.players
+        .where((player) => player.hands.any((hand) => hand.cards.isNotEmpty))
+        .toList();
+    int dealtAt(int seat, int index) =>
+        300 + (index * (seats.length + 1) + seat) * stepMs;
+    var lands = 0;
+    void leaves(String id, int at) {
+      _cardDelays[id] = at;
+      lands = math.max(lands, at + cardFlightMs);
+    }
+
+    for (final (seat, player) in seats.indexed) {
+      final old = [
+        for (final held in before.players)
+          if (held.id == player.id)
+            for (final hand in held.hands)
+              for (final card in hand.cards) '${card.rank}${card.suit}'
+      ];
+      var drawn = 0;
+      for (final (handIndex, hand) in player.hands.indexed) {
+        for (final (index, card) in hand.cards.indexed) {
+          if (old.remove('${card.rank}${card.suit}')) continue;
+          leaves(_cardId(player.id, handIndex, index, card),
+              deal ? dealtAt(seat, index) : drawn++ * 180);
+        }
+      }
+    }
+    final dealer = snapshot.dealer;
+    final held = before.dealer.cards.length;
+    for (var index = held; index < dealer.cards.length; index++) {
+      leaves(
+          _cardId('dealer', 0, index, dealer.cards[index]),
+          deal && index < 2
+              ? dealtAt(seats.length, index)
+              : lands + (dealerStepMs - cardFlightMs));
+    }
+    if (deal && dealer.holeCardHidden) {
+      leaves(_cardId('dealer', 0, 1, null), dealtAt(seats.length, 1));
+    }
+    // A moment to read the result before the pot moves.
+    return settles ? lands + 250 : lands;
+  }
+
+  void _gatherCards() {
+    final canvas = _canvasKey.currentContext?.findRenderObject() as RenderBox?;
+    var count = 0;
+    for (final key in _cardKeys.values) {
+      final box = key.currentContext?.findRenderObject() as RenderBox?;
+      final card = key.currentWidget;
+      if (canvas == null || box == null || card is! DealtCard) continue;
+      Offset at(Offset local) => canvas.globalToLocal(box.localToGlobal(local));
+      final top = at(box.size.topCenter(Offset.zero));
+      final bottom = at(box.size.bottomCenter(Offset.zero));
+      _flights.add(TableFlight.gather(
+        card: card.card,
+        height: bottom.dy - top.dy,
+        from: (top + bottom) / 2,
+        to: _deckSpot,
+        deckHeight: _deckHeight,
+        delayMs: count++ * 35,
+      ));
+    }
+    _cardKeys.clear();
+    _cardDelays.clear();
+    if (count > 0) {
+      _after(cardFlightMs + count * 35, () => _shuffles++);
+    }
+  }
+
+  int _betAmount(PlayerView player) => _betByChips
+      ? worth(_chips[player.id]!.picked)
+      : math.min(_wheelBet, maxBet(player.chips));
+
+  /// How much of the pot is this player's.
+  Widget _wager(PlayerView player) {
+    final wager = worth(_chips[player.id]!.felt);
+    return Center(
       key: ValueKey('wager-${player.id}'),
-      left: spot.dx - _wagerSize.width / 2,
-      top: spot.dy - _wagerSize.height / 2,
-      width: _wagerSize.width,
-      height: _wagerSize.height,
-      child: wager == 0
-          ? const SizedBox.shrink()
-          : Opacity(
-              opacity: choosing ? 0.5 : 1,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Flexible(
-                      child: ChipStacks(
-                          chips: _shownChips(snapshot, player).felt,
-                          chipSize: 26)),
-                  const SizedBox(height: 2),
-                  Text('$wager',
-                      style: const TextStyle(
-                          color: _gold,
-                          fontSize: 11,
-                          height: 1.2,
-                          fontWeight: FontWeight.w800)),
-                ],
-              ),
-            ),
+      child: wager == 0 ? null : Text('BET $wager', style: _amountStyle),
     );
   }
+
+  /// Everyone's bets, together in the middle until the hand is won.
+  Widget _pot(GameSnapshot snapshot) {
+    final pot = <int, int>{};
+    for (final player in snapshot.players) {
+      (_feltShown[player.id] ?? _chips[player.id]!.felt)
+          .forEach((value, count) => pot[value] = (pot[value] ?? 0) + count);
+    }
+    return Row(
+      key: const ValueKey('pot'),
+      mainAxisAlignment: MainAxisAlignment.center,
+      spacing: 8,
+      children: [
+        if (pot.isNotEmpty) ...[
+          Flexible(child: ChipStacks(chips: pot, chipSize: 30)),
+          Text('${worth(pot)}', style: _amountStyle.copyWith(fontSize: 16)),
+        ],
+      ],
+    );
+  }
+
+  static const _amountStyle =
+      TextStyle(color: _gold, fontSize: 13, fontWeight: FontWeight.w800);
 
   Widget _dealerSeat(GameSnapshot snapshot) {
     final dealer = snapshot.dealer;
-    return Container(
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
-      decoration: BoxDecoration(
-        color: _surface.withValues(alpha: 0.92),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-            color: snapshot.phase == 'DEALER'
-                ? _gold.withValues(alpha: 0.72)
-                : Colors.white.withValues(alpha: 0.1)),
-      ),
-      child: Column(
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Text(_text('dealer'),
-                  style: const TextStyle(
-                      color: Color(0xFFB4C9BE),
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 2,
-                      fontSize: 11)),
-              if (dealer.cards.isNotEmpty) ...[
-                const SizedBox(width: 8),
-                dealer.holeCardHidden || dealer.total == null
-                    // Only the up-card is known: show its value and that one card is still hidden.
-                    ? _scoreBadge(_visibleTotal(dealer.cards).$1,
-                        _visibleTotal(dealer.cards).$2,
-                        hidden: dealer.holeCardHidden)
-                    : _scoreBadge(dealer.total!, dealer.soft == true),
-              ],
-            ],
-          ),
-          const SizedBox(height: 8),
-          Expanded(
-            child: Center(
-              child: _cardRow(dealer.cards,
-                  hiddenCard: dealer.holeCardHidden, cardHeight: 92),
-            ),
-          ),
-        ],
+    return Column(
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          spacing: 8,
+          children: [
+            Text(_text('dealer'),
+                style: TextStyle(
+                    color: snapshot.phase == 'DEALER' ? _gold : Colors.white70,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 2,
+                    fontSize: 12)),
+            if (dealer.cards.isNotEmpty && !_dealing)
+              dealer.holeCardHidden || dealer.total == null || _revealing
+                  // Only the up-card is known: show its value and that one card is still hidden.
+                  ? _scoreBadge(_visibleTotal(dealer.cards.sublist(0, 1)).$1,
+                      _visibleTotal(dealer.cards.sublist(0, 1)).$2,
+                      hidden: true)
+                  : _scoreBadge(dealer.total!, dealer.soft == true),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (dealer.cards.isNotEmpty)
+          _cardRow('dealer', 0, dealer.cards,
+              hiddenCard: dealer.holeCardHidden, cardHeight: 112),
+      ],
+    );
+  }
+
+  Widget _avatar(GameSnapshot snapshot, PlayerView player, double size) {
+    final isCurrent = player.id == snapshot.currentPlayerId;
+    return Opacity(
+      opacity: player.suspended || player.out != null ? 0.45 : 1,
+      child: Container(
+        width: size,
+        height: size,
+        padding: const EdgeInsets.all(2),
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(
+              color: isCurrent ? _gold : Colors.white38,
+              width: isCurrent ? 2.5 : 1),
+          boxShadow: isCurrent
+              ? [BoxShadow(color: _gold.withValues(alpha: 0.6), blurRadius: 12)]
+              : null,
+        ),
+        child:
+            ClipOval(child: widget.host.buildAvatar(context, player.id, null)),
       ),
     );
   }
 
-  Widget _seat(GameSnapshot snapshot, PlayerView player) {
-    final isSelf = player.id == widget.launch.viewerId;
-    final isCurrent = player.id == snapshot.currentPlayerId;
-    return Container(
-      padding: const EdgeInsets.all(8),
-      decoration: BoxDecoration(
-        color: _surface.withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: isCurrent
-              ? _gold.withValues(alpha: 0.85)
-              : isSelf
-                  ? _red.withValues(alpha: 0.55)
-                  : Colors.white.withValues(alpha: 0.08),
-          width: isCurrent ? 2 : 1,
-        ),
-        boxShadow: isCurrent
-            ? [BoxShadow(color: _gold.withValues(alpha: 0.25), blurRadius: 14)]
-            : null,
-      ),
+  /// Another player: avatar, name and chips at the table's edge, their cards and bet in front of them.
+  Widget _sideSeat(GameSnapshot snapshot, PlayerView player,
+      {required bool onLeft}) {
+    final identity = SizedBox(
+      width: 68,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Row(
-            children: [
-              SizedBox.square(
-                dimension: 22,
-                child: ClipOval(
-                    child: widget.host.buildAvatar(context, player.id, null)),
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  isSelf ? '${player.name} · ${_text('you')}' : player.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: isSelf ? Colors.white : const Color(0xFFC3C8CC),
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700),
-                ),
-              ),
-              Text(
-                  switch (player.out) {
-                    'busted' => _text('outBusted'),
-                    'left' => _text('outLeft'),
-                    _ when _controller.offlinePlayerIds.contains(player.id) =>
-                      _text('offline'),
-                    _ => '${player.chips}',
-                  },
-                  style: const TextStyle(
-                      color: _gold, fontWeight: FontWeight.w700, fontSize: 10)),
-            ],
-          ),
-          const SizedBox(height: 4),
+          _avatar(snapshot, player, 42),
+          const SizedBox(height: 3),
+          Text(player.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700)),
+          Text(
+              switch (player.out) {
+                'busted' => _text('outBusted'),
+                'left' => _text('outLeft'),
+                _ when player.suspended => _text('away'),
+                _ when _controller.offlinePlayerIds.contains(player.id) =>
+                  _text('offline'),
+                // What lies there now: winnings count once they arrive.
+                _ => '${worth(_chips[player.id]!.seat)}',
+              },
+              style: _amountStyle.copyWith(fontSize: 12)),
+          const SizedBox(height: 2),
           SizedBox(
-            height: 18,
-            child: ChipStacks(
-                chips: _shownChips(snapshot, player).seat,
-                chipSize: 18,
-                sideways: true),
+            height: 26,
+            child: ChipStacks(chips: _chips[player.id]!.seat, chipSize: 16),
           ),
-          const SizedBox(height: 4),
+        ],
+      ),
+    );
+    final play = Expanded(
+      child: Column(
+        children: [
           Expanded(
-            child: player.hands.isEmpty
+            child: player.hands.every((hand) => hand.cards.isEmpty)
                 ? Center(
                     child: Text(
-                      player.betPlaced || player.ready ? _text('ready') : '…',
-                      style:
-                          const TextStyle(color: Colors.white38, fontSize: 11),
-                    ),
-                  )
-                // Every hand stays in view: after a split they shrink together when the seat is too narrow.
-                : FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: Alignment.topLeft,
-                    child: Row(
-                      spacing: 5,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        for (final (handIndex, hand) in player.hands.indexed)
-                          Container(
-                            padding: const EdgeInsets.fromLTRB(5, 3, 5, 2),
-                            decoration: BoxDecoration(
-                              color: isCurrent &&
-                                      snapshot.currentHandIndex == handIndex
-                                  ? const Color(0xFF263A33)
-                                  : const Color(0xFF171D22),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Column(
-                              children: [
-                                Text('${_text('betLabel')} ${hand.wager}',
-                                    style: const TextStyle(
-                                        color: _gold,
-                                        fontSize: 8,
-                                        fontWeight: FontWeight.w700)),
-                                const SizedBox(height: 2),
-                                _cardRow(hand.cards,
-                                    cardHeight: 52, overlap: true),
-                                const SizedBox(height: 3),
-                                if (hand.cards.isNotEmpty)
-                                  _scoreBadge(hand.total, hand.soft),
-                                if (hand.result != null)
-                                  Text(
-                                    // The server sends stable English result codes; map them to display text.
-                                    _text('result.${hand.result}'),
-                                    style: TextStyle(
-                                        color: hand.result == 'Win' ||
-                                                hand.result == 'Blackjack'
-                                            ? const Color(0xFF8DD3AA)
-                                            : hand.result == 'Push'
-                                                ? Colors.white70
-                                                : const Color(0xFFFF8790),
-                                        fontSize: 9,
-                                        fontWeight: FontWeight.w700),
-                                  ),
-                              ],
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
+                        player.betPlaced || player.ready ? _text('ready') : '',
+                        style: const TextStyle(
+                            color: Colors.white60, fontSize: 12)))
+                : _hands(snapshot, player, cardHeight: 84),
           ),
+          SizedBox(height: 22, child: _wager(player)),
+        ],
+      ),
+    );
+    return Row(
+      spacing: 6,
+      children: onLeft ? [identity, play] : [play, identity],
+    );
+  }
+
+  /// You: cards straight on the table, with your name under them.
+  Widget _selfSeat(GameSnapshot snapshot, PlayerView player) {
+    return Column(
+      children: [
+        Expanded(child: _hands(snapshot, player, cardHeight: 122)),
+        const SizedBox(height: 5),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          spacing: 6,
+          children: [
+            _avatar(snapshot, player, 24),
+            Flexible(
+              child: Text('${player.name} · ${_text('you')}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700)),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _yourPile(GameSnapshot snapshot, PlayerView player) {
+    final chips = _chips[player.id]!;
+    // The bet on the wheel is already taken out of the pile, like chips picked by hand.
+    final rolling = _canBet(snapshot) && !_betByChips;
+    final bet = rolling ? _betAmount(player) : 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        Flexible(
+          child: ChipStacks(
+              chips: rolling ? takeChips(chips.seat, bet).left : chips.seat,
+              chipSize: 32),
+        ),
+        const SizedBox(height: 4),
+        Text('${worth(chips.seat) - bet}',
+            style: _amountStyle.copyWith(fontSize: 16)),
+      ],
+    );
+  }
+
+  /// Every hand stays in view: after a split they shrink together when there is too little room.
+  Widget _hands(GameSnapshot snapshot, PlayerView player,
+      {required double cardHeight}) {
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.bottomCenter,
+      child: Row(
+        spacing: 10,
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          for (final (index, hand) in player.hands.indexed)
+            if (hand.cards.isNotEmpty)
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (hand.result != null && !_revealing)
+                    Text(
+                      // The server sends stable English result codes; map them to display text.
+                      _text('result.${hand.result}'),
+                      style: TextStyle(
+                          color: switch (hand.result) {
+                            'Win' || 'Blackjack' => _green,
+                            'Push' => Colors.white70,
+                            _ => const Color(0xFFFF8790),
+                          },
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800),
+                    ),
+                  // Takes its room from the start, so the cards are dealt to where they stay.
+                  Opacity(
+                    opacity: _dealing ? 0 : 1,
+                    child: _scoreBadge(hand.total, hand.soft),
+                  ),
+                  const SizedBox(height: 4),
+                  // With several hands, the one being played stands out.
+                  Opacity(
+                    opacity: player.hands.length > 1 &&
+                            player.id == snapshot.currentPlayerId &&
+                            snapshot.currentHandIndex != index
+                        ? 0.5
+                        : 1,
+                    child: _cardRow(player.id, index, hand.cards,
+                        cardHeight: cardHeight, overlap: true),
+                  ),
+                ],
+              ),
         ],
       ),
     );
   }
 
-  Widget _actionPanel(
-    GameSnapshot snapshot,
-    PlayerView? self,
-    HandView? currentHand,
-    bool isYourTurn,
-  ) {
+  /// What this player can do right now, straight on the felt.
+  Widget _controls(GameSnapshot snapshot) {
+    final self = snapshot.self;
     // The game-over popup covers the table and holds all the choices.
-    if (snapshot.gameOver) return const SizedBox.shrink();
+    if (snapshot.gameOver || _revealing) return const SizedBox.shrink();
+
+    if (self != null && self.suspended) {
+      return _panel(
+        child: Column(
+          children: [
+            Text(_text('suspended'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w700,
+                    height: 1.4)),
+            const SizedBox(height: 14),
+            _wideButton(_text('resume'), _controller.resume),
+          ],
+        ),
+      );
+    }
 
     if (self?.out == 'busted') {
       return _spectating
@@ -758,81 +1138,50 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
             );
     }
 
-    if (snapshot.phase == 'BETTING') {
-      final hasBet = self?.betPlaced ?? false;
-      if (snapshot.practiceMode && (self?.chips ?? 0) < 10 && !hasBet) {
-        return _practiceRoundPanel(self, canContinue: false);
+    if (snapshot.phase == 'BETTING' && self != null && !self.betPlaced) {
+      if (self.chips < 10) {
+        return snapshot.practiceMode
+            ? _practiceRoundPanel(self, canContinue: false)
+            : _panel();
       }
+      final chips = _chips[self.id]!;
+      final amount = _betAmount(self);
+      final bet =
+          _betByChips ? chips.picked : takeChips(chips.seat, amount).taken;
       return _panel(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _panelHeading(
-                _text('bet'), '${self?.chips ?? 0} ${_text('chips')}'),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [10, 20, 50, 100, 200, 500].map((amount) {
-                final enabled = !hasBet && amount <= (self?.chips ?? 0);
-                final selected = _selectedBet == amount;
-                return ChoiceChip(
-                  label: Text('$amount'),
-                  selected: selected,
-                  onSelected: enabled
-                      ? (_) => setState(() => _selectedBet = amount)
-                      : null,
-                  selectedColor: _red,
-                  backgroundColor: const Color(0xFF1C242A),
-                  labelStyle: TextStyle(
-                      color: selected ? Colors.white : Colors.white70,
-                      fontWeight: FontWeight.w700),
-                  side: BorderSide(color: selected ? _red : Colors.white12),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 13),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: hasBet || (_selectedBet > (self?.chips ?? 0))
-                    ? null
-                    : () => _controller.placeBet(_selectedBet),
-                style: FilledButton.styleFrom(
-                    backgroundColor: _red,
-                    padding: const EdgeInsets.symmetric(vertical: 14)),
-                child: Text(hasBet ? _text('waiting') : _text('placeBet'),
-                    style: const TextStyle(
-                        fontWeight: FontWeight.w800, letterSpacing: 1)),
-              ),
-            ),
-          ],
+        child: BetPicker(
+          chips: chips,
+          balance: self.chips,
+          amount: amount,
+          preview: bet,
+          byChips: _betByChips,
+          onMode: (byChips) => setState(() {
+            _betByChips = byChips;
+            chips.clearPicked();
+          }),
+          onRoll: (value) => setState(() => _wheelBet = value),
+          onChipsMoved: _refresh,
+          onPlace: () => _controller.placeBet(amount, bet),
         ),
       );
     }
 
-    if (snapshot.phase == 'PLAYING' && isYourTurn && currentHand != null) {
+    if (snapshot.phase == 'PLAYING' && snapshot.legalActions.isNotEmpty) {
       return _panel(
-        child: Column(
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 9,
+          runSpacing: 8,
           children: [
-            _panelHeading(_text('yourTurn'), '${currentHand.total}'),
-            const SizedBox(height: 12),
-            Wrap(
-              alignment: WrapAlignment.center,
-              spacing: 9,
-              runSpacing: 8,
-              children: [
-                for (final action in snapshot.legalActions)
-                  _actionButton(action),
-              ],
-            ),
+            for (final action in snapshot.legalActions) _actionButton(action),
           ],
         ),
       );
     }
 
     if (snapshot.phase == 'COMPLETE' && snapshot.practiceMode) {
-      final active = snapshot.players.where((player) => player.out == null);
+      final active = snapshot.players
+          .where((player) => player.out == null && !player.suspended);
       final readyCount = active.where((player) => player.ready).length;
       return _practiceRoundPanel(
         self,
@@ -843,42 +1192,26 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
       );
     }
 
-    return _panel(
-      child: Row(
-        children: [
-          Icon(
-            snapshot.phase == 'COMPLETE'
-                ? Icons.emoji_events_outlined
-                : Icons.hourglass_bottom_rounded,
-            color: _gold,
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              snapshot.phase == 'COMPLETE'
-                  ? _text('finished')
-                  : snapshot.phase == 'DEALER'
-                      ? _text('dealerTurn')
-                      : _text('waiting'),
-              style: const TextStyle(
-                  color: Colors.white70, fontWeight: FontWeight.w700),
-            ),
-          ),
-          if (snapshot.phase == 'COMPLETE')
-            Text(
-              (self?.roundNet ?? 0) >= 0
-                  ? '+${self?.roundNet ?? 0}'
-                  : '${self?.roundNet ?? 0}',
-              style: TextStyle(
-                color: (self?.roundNet ?? 0) >= 0
-                    ? const Color(0xFF8DD3AA)
-                    : const Color(0xFFFF8790),
-                fontSize: 18,
-                fontWeight: FontWeight.w800,
-              ),
-            ),
-        ],
-      ),
+    if (snapshot.phase != 'COMPLETE') return _panel();
+    return _panel(child: _handResult(self, _text('finished')));
+  }
+
+  /// This hand's result, not the running total since the game started.
+  Widget _handResult(PlayerView? self, String label) {
+    final net = self?.roundNet ?? 0;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 12,
+      children: [
+        Text(label,
+            style: const TextStyle(
+                color: Colors.white70, fontWeight: FontWeight.w700)),
+        Text(net >= 0 ? '+$net' : '$net',
+            style: TextStyle(
+                color: net >= 0 ? _green : const Color(0xFFFF8790),
+                fontSize: 20,
+                fontWeight: FontWeight.w800)),
+      ],
     );
   }
 
@@ -964,10 +1297,8 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
   /// Busted players: watch as a spectator, or leave.
   Widget _exitPanel(IconData icon, String message,
       {String? primaryLabel, VoidCallback? onPrimary}) {
-    final hasPrimary = primaryLabel != null;
     return _panel(
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
@@ -983,39 +1314,12 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
             ],
           ),
           const SizedBox(height: 12),
-          if (hasPrimary) ...[
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: onPrimary,
-                style: FilledButton.styleFrom(
-                  backgroundColor: _red,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                child: Text(
-                  primaryLabel,
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w800, letterSpacing: 1),
-                ),
-              ),
-            ),
+          if (primaryLabel != null) ...[
+            _wideButton(primaryLabel, onPrimary),
             const SizedBox(height: 8),
           ],
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: _controller.leave,
-              style: FilledButton.styleFrom(
-                backgroundColor: hasPrimary ? const Color(0xFF273139) : _red,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              child: Text(
-                _text('leaveLobby'),
-                style: const TextStyle(
-                    fontWeight: FontWeight.w800, letterSpacing: 1),
-              ),
-            ),
-          ),
+          _wideButton(_text('leaveLobby'), _controller.leave,
+              color: primaryLabel != null ? const Color(0xFF273139) : _red),
         ],
       ),
     );
@@ -1023,68 +1327,41 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
 
   Widget _practiceRoundPanel(PlayerView? self,
       {required bool canContinue, String? waiting}) {
-    // This hand's result, not the running total since the game started.
-    final netPoints = self?.roundNet ?? 0;
     return _panel(
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Icon(
-                canContinue
-                    ? Icons.emoji_events_outlined
-                    : Icons.account_balance_wallet_outlined,
-                color: _gold,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  canContinue ? _text('finished') : _text('broke'),
-                  style: const TextStyle(
-                    color: Colors.white70,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-              Text(
-                netPoints >= 0 ? '+$netPoints' : '$netPoints',
-                style: TextStyle(
-                  color: netPoints >= 0
-                      ? const Color(0xFF8DD3AA)
-                      : const Color(0xFFFF8790),
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: waiting != null
+          _handResult(self, _text(canContinue ? 'finished' : 'broke')),
+          const SizedBox(height: 10),
+          _wideButton(
+              waiting ?? _text(canContinue ? 'continue' : 'restart'),
+              waiting != null
                   ? null
                   : canContinue
                       ? _controller.continuePractice
-                      : _controller.restartPractice,
-              style: FilledButton.styleFrom(
-                backgroundColor: _red,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              child: Text(
-                waiting ?? (canContinue ? _text('continue') : _text('restart')),
-                style: const TextStyle(
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1,
-                ),
-              ),
-            ),
-          ),
+                      : _controller.restartPractice),
         ],
       ),
     );
   }
+
+  Widget _wideButton(String label, VoidCallback? onPressed,
+          {Color color = _red}) =>
+      SizedBox(
+        width: 300,
+        child: FilledButton(
+          onPressed: onPressed,
+          style: FilledButton.styleFrom(
+            backgroundColor: color,
+            foregroundColor: Colors.white,
+            disabledBackgroundColor: Colors.black45,
+            disabledForegroundColor: Colors.white60,
+            padding: const EdgeInsets.symmetric(vertical: 14),
+          ),
+          child: Text(label,
+              style: const TextStyle(
+                  fontWeight: FontWeight.w800, letterSpacing: 1)),
+        ),
+      );
 
   Widget _actionButton(String action) {
     final emphasized = action == 'hit' || action == 'stand';
@@ -1106,41 +1383,19 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     );
   }
 
-  Widget _panel({required Widget child}) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: _surface.withValues(alpha: 0.95),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (_controller.errorMessage != null) ...[
-            Text(_controller.errorMessage!,
-                style: const TextStyle(color: Color(0xFFFF9A9F), fontSize: 12)),
-            const SizedBox(height: 10),
-          ],
-          child,
-        ],
-      ),
-    );
-  }
-
-  Widget _panelHeading(String title, String trailing) {
-    return Row(
+  /// Controls, under the last error if there is one.
+  Widget _panel({Widget? child}) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Expanded(
-            child: Text(title,
-                style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1))),
-        Text(trailing,
-            style: const TextStyle(
-                color: _gold, fontSize: 11, fontWeight: FontWeight.w700)),
+        if (_controller.errorMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(_controller.errorMessage!,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Color(0xFFFF9A9F), fontSize: 12)),
+          ),
+        if (child != null) child,
       ],
     );
   }
@@ -1195,13 +1450,13 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     return (total, aces > 0);
   }
 
-  Widget _cardRow(List<CardView> cards,
+  Widget _cardRow(String owner, int hand, List<CardView> cards,
       {required double cardHeight,
       bool hiddenCard = false,
       bool overlap = false}) {
     final allCards = <Widget>[
-      for (final card in cards) _PlayingCard(card: card, height: cardHeight),
-      if (hiddenCard) _PlayingCard.back(height: cardHeight),
+      for (final (index, card) in [...cards, if (hiddenCard) null].indexed)
+        _dealtCard(owner, hand, index, card, cardHeight),
     ];
     if (allCards.isEmpty) return const SizedBox.shrink();
     return SizedBox(
@@ -1230,63 +1485,29 @@ class _BlackjackScreenState extends State<BlackjackScreen> {
     );
   }
 
-  Widget _disclaimer() {
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.fromLTRB(14, 6, 14, 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-      decoration: BoxDecoration(
-        color: const Color(0xFF281317).withValues(alpha: 0.94),
-        borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _red.withValues(alpha: 0.32)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Icon(Icons.info_outline_rounded,
-              color: Color(0xFFF17882), size: 16),
-          const SizedBox(width: 8),
-          Expanded(
-              child: Text(_text('disclaimer'),
-                  style: const TextStyle(
-                      color: Color(0xFFE3C6C9), fontSize: 10, height: 1.35))),
-        ],
-      ),
+  Widget _dealtCard(
+      String owner, int hand, int index, CardView? card, double height) {
+    final id = _cardId(owner, hand, index, card);
+    return DealtCard(
+      key: _cardKeys.putIfAbsent(id, GlobalKey.new),
+      card: card,
+      height: height,
+      canvas: _canvasKey,
+      deck: (center: _deckSpot, height: _deckHeight),
+      delayMs: _cardDelays[id],
+      // The dealer's second card was already there, face down.
+      flipOnly: _cardKeys.containsKey(_cardId(owner, hand, index, null)) &&
+          card != null,
     );
   }
-}
 
-class _PlayingCard extends StatelessWidget {
-  const _PlayingCard({required this.card, required this.height})
-      : isBack = false;
-
-  const _PlayingCard.back({required this.height})
-      : card = null,
-        isBack = true;
-
-  final CardView? card;
-  final double height;
-  final bool isBack;
-
-  @override
-  Widget build(BuildContext context) {
-    final playingCard = card == null
-        ? playing_cards.PlayingCard(
-            playing_cards.Suit.spades,
-            playing_cards.CardValue.ace,
-          )
-        : card!.toPlayingCard();
-    return SizedBox(
-      height: height,
-      child: playing_cards.PlayingCardView(
-        card: playingCard,
-        showBack: isBack,
-        elevation: 3,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(8),
-          side: const BorderSide(color: Color(0xFFD8D1C2), width: 0.5),
-        ),
-      ),
+  Widget _disclaimer() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+      child: Text(_text('disclaimer'),
+          textAlign: TextAlign.center,
+          style: const TextStyle(
+              color: Color(0xFFB99A9E), fontSize: 10, height: 1.3)),
     );
   }
 }
@@ -1301,7 +1522,7 @@ class _AmbientBackground extends StatelessWidget {
         gradient: RadialGradient(
           center: Alignment(0.82, -0.85),
           radius: 1.3,
-          colors: [Color(0xFF241418), Color(0xFF111317), Color(0xFF090B0E)],
+          colors: [Color(0xFF3A1622), Color(0xFF24121B), Color(0xFF150C12)],
           stops: [0, 0.44, 1],
         ),
       ),

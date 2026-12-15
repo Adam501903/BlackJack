@@ -70,7 +70,7 @@ GameSnapshot _fivePlayerSnapshot() => GameSnapshot.fromJson({
 void main() {
   for (final size in const [Size(1280, 900), Size(390, 844)]) {
     testWidgets(
-        'round table seats five players anticlockwise without overflow at $size',
+        'the table seats five players anticlockwise without overflow at $size',
         (tester) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1;
@@ -124,9 +124,20 @@ void main() {
       }
       // You (Player 1) sit at the bottom. Play goes anticlockwise: Player 2 and 3 act after you and sit up the
       // right side; Player 5 and 4 act before you and sit on the left.
-      Offset at(String name) => tester.getCenter(find.text(name));
-      final tableCenter = at('PLAY ORDER');
+      // The timer above the table also shows whose turn it is.
+      Offset at(String name) => tester.getCenter(find.text(name).last);
+      final tableCenter = tester.getCenter(find.byType(BlackjackScreen));
       final you = at('Player 1 · YOU');
+      // Your pile is right beside you, and the timer is centered above the table.
+      final pile = tester.getRect(find.byKey(const ValueKey('your-chips')));
+      expect(
+          pile.left,
+          greaterThan(
+              tester.getRect(find.byKey(const ValueKey('seat-p1'))).right));
+      expect(pile.right, lessThan(size.width));
+      final timer = tester.getRect(find.byKey(const ValueKey('timer')));
+      expect((timer.center.dx - tableCenter.dx).abs(), lessThan(2));
+      expect(timer.bottom, lessThan(tester.getRect(find.text('DEALER')).top));
       expect((you.dx - tableCenter.dx).abs(), lessThan(20),
           reason: 'you sit at the bottom centre');
       for (final name in ['Player 2', 'Player 3', 'Player 4', 'Player 5']) {

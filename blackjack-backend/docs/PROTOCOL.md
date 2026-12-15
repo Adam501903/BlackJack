@@ -25,18 +25,19 @@ Routes marked **Development only** (`/api/dev/...`) refuse every request unless 
 | Platform → backend | `DELETE /api/games/:gameId` | Signed `{}`; idempotent rollback. |
 | Client → backend | `GET /api/games/:gameId/state` | Authenticated player snapshot, membership checked. |
 | Client → backend | `GET /api/games/:gameId/spectator-state` | Authenticated; denied because spectator rosters are not yet integrated. |
-| Client → backend | `POST /api/games/:gameId/bet` | `{type:"bet",amount,actionId,expectedRevision}`. Bet is even, 10–500 chips, within balance. |
+| Client → backend | `POST /api/games/:gameId/bet` | `{type:"bet",amount,actionId,expectedRevision,chips?}`. Bet is even, 10–500 chips, within balance. |
 | Client → backend | `POST /api/games/:gameId/action` | `{type:"hit"|"stand"|"double"|"split",actionId,expectedRevision}`. |
 | Client → server | `join-game` / `reconnect-game` | `{gameId,playerId}`. UID must equal verified socket identity. Ack contains the current snapshot. |
-| Client → server | `place-bet` | `{amount,actionId,expectedRevision}`. Ack returns `{success,actionId,revision}`. |
+| Client → server | `place-bet` | `{amount,actionId,expectedRevision,chips?}`. `chips` is the chips put down, as counts by value (500, 100, 25, 5, 1), e.g. `{"25":3,"5":5}`; it must add up to `amount` (otherwise 400). Ack returns `{success,actionId,revision}`. |
 | Client → server | `game-action` | `{type,actionId,expectedRevision}`. Ack returns `{success,actionId,revision}`. |
 | Client → server | `continue-game` | `{actionId,expectedRevision}`. Practice-only. Solo dev tables: starts a fresh single-deck hand, keeping the chip balance. Lobby games: marks the player ready, and the next hand deals once every active player is ready. |
 | Client → server | `restart-game` | `{actionId,expectedRevision}`. Solo dev tables only (`POST /api/dev/games`): available below 10 chips, restores the balance to 1000. Rejected in lobby games. |
+| Client → server | `resume-game` | `{actionId,expectedRevision}`. Lobby games: a player suspended for inactivity takes their seat back. Does nothing if they are not suspended. |
 | Client → server | `leave-game` | `{gameId}`. Platform matches and solo dev tables: abandons the unfinished deal for everyone. Lobby games: kicks only the leaver (see below). Ack `{success,...}`. Disconnect alone never abandons. |
 | Client → server | `rematch` | **Development lobby games only.** `{gameId}` after game over. Owner = Restart, others = Ready. Ack `{success:true,lobby}` or `{success:false,message}`. |
 | Server → client | `game-state-sync` | Full snapshot projected for that socket's verified player. |
-| Server → client | `game-ended`, `player-exited`, `redirect-to-lobby` | Terminal snapshot and explicit exit/navigation signals. `player-exited` is `{playerId, reason}`, with reason `ABANDON` (left) or `AFK_KICK` (inactivity). It goes to the removed player's sockets, which then get no more updates for that game. |
-| Server → client | `player-disconnected` / `player-reconnected` | `{playerId}`. Sent to the table when a player's last socket for the game drops, and when they join again. A disconnect alone never removes a player; the AFK timeout does. The `join-game` ack also lists `offlinePlayerIds`. |
+| Server → client | `game-ended`, `player-exited`, `redirect-to-lobby` | Terminal snapshot and explicit exit/navigation signals. `player-exited` is `{playerId, reason}`, with reason `ABANDON` (left). It goes to the removed player's sockets, which then get no more updates for that game. |
+| Server → client | `player-disconnected` / `player-reconnected` | `{playerId}`. Sent to the table when a player's last socket for the game drops, and when they join again. Neither a disconnect nor the AFK timeout removes a player. The `join-game` ack also lists `offlinePlayerIds`. |
 | Server → client | `action-accepted` / `move-error` | Acknowledgement or stable rejection with `actionId`. |
 
 ### Errors
@@ -72,10 +73,13 @@ The backend owns the deadline. Snapshots carry `turnDeadlineMs` (absolute server
 - **Never due:** a practice table that started with one player (solo against the dealer) has no limit, and its snapshots carry no `turnDeadlineMs`. A table that started with more players keeps the limit even when one is left, and so do one-player platform matches, so an abandoned one still ends and releases its session.
 - **Limit:** `turnTimeoutSeconds`, default 30. A new game's first deadline gets 30 s extra so players can load the table.
 - **Reset:** the deadline restarts on every move in `PLAYING` and at the start of each betting or ready-up phase. Other players acting does not extend an idle player's deadline.
-- **On expiry, lobby (elimination) games:** each idle player is kicked exactly like `leave-game` (`player-exited` with `AFK_KICK`). If that leaves one player, the game ends and they win; they are not kicked too.
+- **On expiry, lobby (elimination) games:** each idle player is **suspended** (`suspended: true` in their player entry). They keep their seat and chips, their unfinished hands stand and are settled, and from then on they are not dealt in or waited for. They stay connected and can send `resume-game` at any time; between hands that restarts the deadline, so they get the full limit. Until then their bets and `continue-game` are refused (409).
+  - Suspended players are still in the game, so it does not end while they have chips.
+  - If everyone is suspended the table pauses with no deadline. It is dropped, with its lobby, once it has been paused for an hour and another game is created.
+  - If the lobby owner is suspended at game over, ownership passes to the earliest joiner who is present, so someone can restart.
 - **On expiry, one-deal matches:** a leave would cancel the match, so the server acts for the idle player instead: the minimum bet of 10, or stand.
 
-Snapshot phases are `BETTING`, `PLAYING`, `DEALER`, and `COMPLETE`. Fields include `protocolVersion`, `gameId`, `matchId`, `practiceMode`, monotonic `revision`, `serverTimeMs`, public player hands and chips, dealer up-card (only during play), `self:{playerId,legalActions}`, `gameOver` and, while someone is due to act, `turnDeadlineMs`. Each player entry has `ready`, and `out: "busted"` once busted. Kicked players are omitted. Lobby games also send `winnerId` (when there is one) and `ownerId`. The 52-card deck is never serialized. Platform matches retain one hand per match.
+Snapshot phases are `BETTING`, `PLAYING`, `DEALER`, and `COMPLETE`. Fields include `protocolVersion`, `gameId`, `matchId`, `practiceMode`, monotonic `revision`, `serverTimeMs`, public player hands and chips, dealer up-card (only during play), `self:{playerId,legalActions}`, `gameOver` and, while someone is due to act, `turnDeadlineMs`. Each player entry has `ready`, `out: "busted"` once busted, `suspended: true` while away, and `betChips` (the `chips` sent with the bet) until the next hand. A double or split adds the same chips again. It is for display only; amounts come from `wager` and `chips`. Players who left are omitted. Lobby games also send `winnerId` (when there is one) and `ownerId`. The 52-card deck is never serialized. Platform matches retain one hand per match.
 
 Internal HMAC headers are `x-internal-timestamp` (Unix milliseconds) and `x-internal-signature` (hex HMAC-SHA256 of `${timestamp}.${JSON.stringify(body)}`). Keep the secret on the trusted server, use TLS in deployment, and sign/send the same JSON object representation.
 

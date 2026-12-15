@@ -46,6 +46,18 @@ Chips chipsFor(int amount, {bool mixed = false}) {
   return (taken: taken, left: left);
 }
 
+/// The chips of [pile] that are not in [other].
+Chips minusChips(Chips pile, Chips other) => {
+      for (final MapEntry(:key, :value) in pile.entries)
+        if (value > (other[key] ?? 0)) key: value - (other[key] ?? 0)
+    };
+
+Chips plusChips(Chips pile, Chips other) {
+  final sum = {...pile};
+  _add(sum, other);
+  return sum;
+}
+
 void _add(Chips pile, Chips chips) {
   chips.forEach((value, count) {
     final total = (pile[value] ?? 0) + count;
@@ -56,9 +68,9 @@ void _add(Chips pile, Chips chips) {
 /// One player's chips, followed from snapshot to snapshot. The server only knows amounts, so this works out which
 /// chips moved: bets come out of the player's pile, a lost bet goes, and winnings are added to what they hold.
 class PlayerChips {
-  PlayerChips(int balance, int wagered) {
+  PlayerChips(int balance, int wagered, {Chips? bet}) {
     _start(balance + wagered);
-    update(balance, wagered);
+    update(balance, wagered, bet: bet);
   }
 
   /// More than this of one value is untidy: the dealer changes just enough of them for the next value up.
@@ -66,6 +78,32 @@ class PlayerChips {
 
   late Chips _seat;
   Chips _felt = {};
+  Chips _picked = {};
+
+  /// Chips set aside by hand for the next bet, no longer part of [seat].
+  Chips get picked => _picked;
+
+  void pick(int value) {
+    _add(_seat, {value: -1});
+    _add(_picked, {value: 1});
+  }
+
+  void unpick(int value) {
+    _add(_picked, {value: -1});
+    _add(_seat, {value: 1});
+  }
+
+  void clearPicked() {
+    _add(_seat, _picked);
+    _picked = {};
+  }
+
+  /// Colors down: changes one chip of [value] for the same amount in the next value down.
+  void colorDown(int value) {
+    final smaller = chipValues[chipValues.indexOf(value) + 1];
+    _add(_seat, {value: -1});
+    _add(_seat, {smaller: value ~/ smaller});
+  }
 
   /// Chips still at the player's seat.
   Chips get seat => _seat;
@@ -78,9 +116,14 @@ class PlayerChips {
     _felt = {};
   }
 
-  /// [wagered] is what is in play now: 0 once the hand is settled.
-  void update(int balance, int wagered) {
+  /// [wagered] is what is in play now: 0 once the hand is settled. [bet] is the chips it was made with, if known.
+  void update(int balance, int wagered, {Chips? bet}) {
     final total = balance + wagered;
+    // Someone else's move: keep the chips this player is picking.
+    if (wagered == worth(_felt) && balance == worth(_seat) + worth(_picked)) {
+      return;
+    }
+    clearPicked();
     // Too little to bet before: a refill, which needs a fresh mix of chips.
     if (worth(_seat) + worth(_felt) < 10) _start(total);
 
@@ -95,9 +138,22 @@ class PlayerChips {
     if (change < 0) _seat = takeChips(_seat, -change).left;
     if (settled || change != 0) _tidy();
 
-    final bet = takeChips(_seat, wagered - worth(_felt));
-    _seat = bet.left;
-    _add(_felt, bet.taken);
+    final owed = wagered - worth(_felt);
+    if (owed == 0) return;
+    if (bet != null && worth(bet) == wagered) {
+      final added = minusChips(bet, _felt);
+      final holds = worth(added) == owed &&
+          added.entries.every((pile) => (_seat[pile.key] ?? 0) >= pile.value);
+      // Another player may have changed chips without us seeing it; then only their pile is approximate.
+      holds
+          ? added.forEach((value, count) => _add(_seat, {value: -count}))
+          : _seat = takeChips(_seat, owed).left;
+      _felt = {...bet};
+      return;
+    }
+    final usual = takeChips(_seat, owed);
+    _seat = usual.left;
+    _add(_felt, usual.taken);
   }
 
   void _tidy() {

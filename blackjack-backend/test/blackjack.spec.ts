@@ -9,6 +9,8 @@ import {
   expireTurn,
   handValue,
   leaveGame,
+  pausedSince,
+  resumeGame,
   legalActions,
   placeBet,
   playersDueToAct,
@@ -259,7 +261,7 @@ describe('Blackjack rules', () => {
     assert.equal(game.phase, 'BETTING');
   });
 
-  it('kicks idle players at the AFK deadline in elimination tables, without others extending it', () => {
+  it('suspends idle players at the AFK deadline in elimination tables, without others extending it', () => {
     const game = table();
     refreshDeadline(game, 0);
     assert.equal(game.deadlineMs, 30_000);
@@ -268,15 +270,80 @@ describe('Blackjack rules', () => {
     refreshDeadline(game, 2_000);
     assert.equal(game.deadlineMs, 30_000, 'other players betting does not extend the idle player\'s deadline');
     assert.deepEqual(playersDueToAct(game), ['c']);
-    assert.deepEqual(expireTurn(game, 29_999), []);
-    assert.deepEqual(expireTurn(game, 30_000), ['c']);
-    assert.equal(game.phase, 'PLAYING', 'the hand deals once the idle player is gone');
+    expireTurn(game, 29_999);
+    assert.equal(game.players[2].suspendedAt, undefined);
+    expireTurn(game, 30_000);
+    assert.equal(game.phase, 'PLAYING', 'the hand deals without the idle player');
+    const c = projectForPlayer(game, 'b').players[2];
+    assert.equal(c.suspended, true);
+    assert.deepEqual([c.chips, c.hands.length], [1000, 0], 'they keep their chips and get no cards');
 
     refreshDeadline(game, 31_000);
     assert.equal(game.deadlineMs, 61_000);
-    assert.deepEqual(expireTurn(game, 61_000), ['a']);
-    assert.equal(projectForPlayer(game, 'b').currentPlayerId, 'b');
-    assert.deepEqual(projectForPlayer(game, 'b').players.map((player) => player.id), ['b'], 'a and c were kicked');
+    expireTurn(game, 61_000);
+    assert.equal(projectForPlayer(game, 'b').currentPlayerId, 'b', 'a\'s hand stood');
+    assert.equal(game.players[0].hands.length, 1, 'and still plays out against the dealer');
+
+    act(game, 'b', 'stand');
+    assert.equal(game.gameOver, undefined, 'suspended players are still in the game');
+    continuePracticeRound(game, 'b');
+    assert.equal(game.phase, 'BETTING', 'only present players have to continue');
+  });
+
+  it('shows everyone the chips a bet was made with, and refuses ones that do not add up', () => {
+    const game = table();
+    const bad: unknown[] = [{ 25: 3 }, { 25: 4.5 }, { 50: 2 }, { 25: 5, 5: -5 }, [100], 'x', null, { 100: 1, 25: 0 }];
+    for (const chips of bad) {
+      assert.throws(() => placeBet(game, 'a', 100, 0, chips), /INVALID_BET/, JSON.stringify(chips));
+    }
+    assert.equal(game.players[0].chips, 1000, 'a refused bet takes nothing');
+    placeBet(game, 'a', 100, 0, { 25: 3, 5: 5 });
+    assert.deepEqual(projectForPlayer(game, 'b').players[0].betChips, { 25: 3, 5: 5 });
+    placeBet(game, 'b', 100);
+    assert.equal(projectForPlayer(game, 'a').players[1].betChips, undefined, 'chips are optional');
+    placeBet(game, 'c', 100);
+    for (const id of ['a', 'b', 'c']) act(game, id, 'stand');
+    assert.ok(projectForPlayer(game, 'b').players[0].betChips, 'still there for the payout');
+    for (const id of ['a', 'b', 'c']) continuePracticeRound(game, id);
+    assert.equal(projectForPlayer(game, 'b').players[0].betChips, undefined);
+  });
+
+  it('lets a suspended player resume with a full deadline and be dealt in again', () => {
+    const game = table();
+    refreshDeadline(game, 0);
+    placeBet(game, 'a', 100);
+    placeBet(game, 'b', 100);
+    expireTurn(game, 30_000);
+    act(game, 'a', 'stand');
+    act(game, 'b', 'stand');
+    continuePracticeRound(game, 'a');
+    continuePracticeRound(game, 'b');
+    refreshDeadline(game, 40_000);
+    assert.throws(() => placeBet(game, 'c', 100), /SUSPENDED/);
+
+    resumeGame(game, 'c');
+    refreshDeadline(game, 69_000);
+    assert.equal(game.deadlineMs, 99_000);
+    for (const id of ['a', 'b', 'c']) placeBet(game, id, 100);
+    assert.equal(game.players[2].hands[0].cards.length, 2);
+  });
+
+  it('pauses when everyone idles, and whoever resumes plays on', () => {
+    const game = table();
+    refreshDeadline(game, 0);
+    expireTurn(game, 30_000);
+    refreshDeadline(game, 30_000);
+    assert.equal(game.phase, 'BETTING');
+    assert.equal(game.gameOver, undefined);
+    assert.equal(game.deadlineMs, undefined);
+    assert.equal(pausedSince(game), 30_000);
+
+    resumeGame(game, 'b');
+    refreshDeadline(game, 50_000);
+    assert.equal(pausedSince(game), undefined);
+    assert.equal(game.deadlineMs, 80_000);
+    placeBet(game, 'b', 100);
+    assert.notEqual(game.phase, 'BETTING');
   });
 
   it('never times out a practice table that started with one player, but still times everyone else', () => {
@@ -288,7 +355,8 @@ describe('Blackjack rules', () => {
     for (const elimination of [true, false]) {
       const solo = start(['a'], true, elimination);
       assert.equal(solo.deadlineMs, undefined);
-      assert.deepEqual(expireTurn(solo, Number.MAX_SAFE_INTEGER), []);
+      expireTurn(solo, Number.MAX_SAFE_INTEGER);
+      assert.equal(solo.players[0].suspendedAt, undefined);
       placeBet(solo, 'a', 100);
       refreshDeadline(solo, 0);
       assert.equal(solo.deadlineMs, undefined, 'nor once the hand is dealt');
@@ -301,15 +369,7 @@ describe('Blackjack rules', () => {
     assert.equal(shrunk.deadlineMs, 30_000, 'a table that started with more players keeps it');
   });
 
-  it('ends the game instead of kicking the last player when everyone idles', () => {
-    const game = table();
-    refreshDeadline(game, 0);
-    assert.deepEqual(expireTurn(game, 30_000), ['a', 'b']);
-    assert.equal(game.gameOver, true);
-    assert.equal(game.winnerId, 'c');
-  });
-
-  it('acts for idle players in one-deal matches instead of kicking them', () => {
+  it('acts for idle players in one-deal matches instead of suspending them', () => {
     const game = createGame({
       gameId: 'platform',
       matchId: 3,
@@ -319,7 +379,7 @@ describe('Blackjack rules', () => {
     });
     refreshDeadline(game, 0);
     assert.equal(game.deadlineMs, 45_000);
-    assert.deepEqual(expireTurn(game, 45_000), []);
+    expireTurn(game, 45_000);
     assert.equal(game.phase, 'PLAYING');
     assert.deepEqual(game.players.map((player) => player.hands[0].wager), [10, 10], 'both were auto-bet the minimum');
     refreshDeadline(game, 45_000);

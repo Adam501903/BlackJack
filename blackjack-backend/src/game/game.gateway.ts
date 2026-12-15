@@ -156,7 +156,7 @@ export class GameGateway implements OnGatewayInit, OnGatewayDisconnect {
   placeBet(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
     return this.command(client, body, () => {
       const command = this.validateCommand(body, 'bet');
-      return [command.actionId, this.games.submitBet(this.requireGame(client), this.requirePlayer(client), command.amount, command.actionId, command.expectedRevision)];
+      return [command.actionId, this.games.submitBet(this.requireGame(client), this.requirePlayer(client), command.amount, command.actionId, command.expectedRevision, (body as Record<string, unknown>).chips)];
     });
   }
 
@@ -181,6 +181,14 @@ export class GameGateway implements OnGatewayInit, OnGatewayDisconnect {
     return this.command(client, body, () => {
       const command = this.validateControlCommand(body);
       return [command.actionId, this.games.restartPractice(this.requireGame(client), this.requirePlayer(client), command.actionId, command.expectedRevision)];
+    });
+  }
+
+  @SubscribeMessage('resume-game')
+  resumeGame(@ConnectedSocket() client: ClientSocket, @MessageBody() body: unknown) {
+    return this.command(client, body, () => {
+      const command = this.validateControlCommand(body);
+      return [command.actionId, this.games.resume(this.requireGame(client), this.requirePlayer(client), command.actionId, command.expectedRevision)];
     });
   }
 

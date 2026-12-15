@@ -14,7 +14,9 @@ class LobbyBrowserPage extends StatefulWidget {
 }
 
 class _LobbyBrowserPageState extends State<LobbyBrowserPage> {
-  final _backend = TextEditingController(text: 'http://localhost:3010');
+  final _backend = TextEditingController(
+      text: const String.fromEnvironment('BACKEND',
+          defaultValue: 'http://localhost:3010'));
   final _playerId = TextEditingController(text: 'player-1');
   final _playerName = TextEditingController(text: 'Player 1');
   int _maxPlayers = 2;
@@ -169,7 +171,11 @@ class _LobbyBrowserPageState extends State<LobbyBrowserPage> {
           if (passcode != null) 'passcode': passcode,
         },
       );
-      if (mounted) _openLobby(backend, joined);
+      // They typed it to get in, so keep it: they may need to invite others if they become the host.
+      if (mounted) {
+        _openLobby(
+            backend, {...joined, if (passcode != null) 'passcode': passcode});
+      }
     } catch (error) {
       await _refreshLobbies();
       if (mounted) setState(() => _error = 'Could not join lobby: $error');
@@ -636,7 +642,7 @@ class _LobbyWaitingPageState extends State<LobbyWaitingPage> {
                 '${players.length} / $maxPlayers seats filled',
                 style: const TextStyle(color: Color(0xFF9AA2A9)),
               ),
-              // Only the creator's create response carries the passcode; polls never do.
+              // Kept from creating or joining; polls never carry it, so everyone in the party sees it but outsiders don't.
               if (widget.lobby['passcode'] is String) ...[
                 const SizedBox(height: 14),
                 SelectableText(

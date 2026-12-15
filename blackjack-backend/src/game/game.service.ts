@@ -20,11 +20,13 @@ import {
   FIRST_CONNECT_GRACE_MS,
   GameState,
   leaveGame,
+  pausedSince,
   refreshDeadline,
   placeBet,
   projectForPlayer,
   projectForSpectator,
   restartPractice,
+  resumeGame,
 } from '../domain/blackjack';
 import { RateLimiter } from '../common/rate-limiter';
 import { InitializeGameDto } from './game.dto';
@@ -43,10 +45,10 @@ interface Lobby {
   ready: string[];
 }
 
-/** A player removed from a table by the server: their own Leave table, or the AFK timeout. */
+/** A player removed from a table by their own Leave table. */
 export interface KickedPlayer {
   playerId: string;
-  reason: 'ABANDON' | 'AFK_KICK';
+  reason: 'ABANDON';
 }
 
 export interface PlatformGameSummary {
@@ -301,9 +303,9 @@ export class GameService implements BeforeApplicationShutdown {
     return projectForSpectator(game);
   }
 
-  submitBet(gameId: string, playerId: string, amount: number, actionId: string, expectedRevision: number): number {
-    return this.applyAction(gameId, playerId, actionId, expectedRevision, { type: 'bet', amount }, (game) => {
-      placeBet(game, playerId, amount);
+  submitBet(gameId: string, playerId: string, amount: number, actionId: string, expectedRevision: number, chips?: unknown): number {
+    return this.applyAction(gameId, playerId, actionId, expectedRevision, { type: 'bet', amount, chips }, (game) => {
+      placeBet(game, playerId, amount, Date.now(), chips);
     }, false);
   }
 
@@ -332,6 +334,13 @@ export class GameService implements BeforeApplicationShutdown {
   ): number {
     return this.applyAction(gameId, playerId, actionId, expectedRevision, { type: 'restart' }, (game) => {
       restartPractice(game, playerId);
+    }, false);
+  }
+
+  /** A suspended (AFK) player takes their seat back. */
+  resume(gameId: string, playerId: string, actionId: string, expectedRevision: number): number {
+    return this.applyAction(gameId, playerId, actionId, expectedRevision, { type: 'resume' }, (game) => {
+      resumeGame(game, playerId);
     }, false);
   }
 
@@ -383,13 +392,20 @@ export class GameService implements BeforeApplicationShutdown {
   }
 
   /**
-   * Runs on each new game, so memory stays bounded by recent traffic. Only games nobody is due to act in are
-   * dropped; a dropped game then reads as ended (internal-status) or not found (players), as after a restart.
+   * Runs on each new game, so memory stays bounded by recent traffic. Only games nobody is due to act in (finished,
+   * or with every player suspended) are dropped; a dropped game then reads as ended (internal-status) or not found (players), as after a restart.
    */
   dropFinishedGames(now: number): void {
     for (const game of [...this.games.values()]) {
       const idle = game.phase === 'COMPLETE' && game.deadlineMs === undefined && game.endedAt !== undefined;
       if (idle && now - game.endedAt! > FINISHED_GAME_RETENTION_MS) this.delete(game.gameId);
+      // A table everyone walked away from has no timer left to end it.
+      const paused = pausedSince(game);
+      if (paused !== undefined && now - paused > FINISHED_GAME_RETENTION_MS) {
+        const lobby = this.lobbyForGame(game.gameId);
+        if (lobby) this.lobbies.delete(lobby.id);
+        this.delete(game.gameId);
+      }
     }
   }
 
@@ -447,14 +463,13 @@ export class GameService implements BeforeApplicationShutdown {
     const game = this.games.get(gameId);
     if (!game) return;
     const revision = game.revision;
-    const kicked = expireTurn(game, Date.now());
-    for (const playerId of kicked) this.removeFromLobby(gameId, playerId);
+    expireTurn(game, Date.now());
     this.endLobbyIfOver(game);
     if (game.revision === revision) {
       this.schedule(game);
       return;
     }
-    this.changed(game, kicked.map((playerId) => ({ playerId, reason: 'AFK_KICK' as const })));
+    this.changed(game);
   }
 
   private removeFromLobby(gameId: string, playerId: string): void {
@@ -496,6 +511,8 @@ export class GameService implements BeforeApplicationShutdown {
         throw new ConflictException('This player can still bet');
       case 'ELIMINATED':
         throw new ConflictException('This player is out of the game');
+      case 'SUSPENDED':
+        throw new ConflictException('You are away from the table; rejoin first');
       case 'GAME_OVER':
         throw new ConflictException('The game is over');
       default:
@@ -523,6 +540,9 @@ export class GameService implements BeforeApplicationShutdown {
     lobby.previousGameId = lobby.gameId;
     lobby.ready = [];
     delete lobby.gameId;
+    // Only the owner can restart, so an owner who is away hands over to the earliest joiner who is here.
+    const isAway = (id: string) => game.players.find((player) => player.id === id)?.suspendedAt !== undefined;
+    if (isAway(lobby.ownerId)) lobby.ownerId = lobby.players.find((player) => !isAway(player.id))?.id ?? lobby.ownerId;
   }
 
   private lobbyForGame(gameId: string): Lobby | undefined {

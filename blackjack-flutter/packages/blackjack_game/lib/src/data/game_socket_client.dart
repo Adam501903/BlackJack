@@ -19,16 +19,17 @@ class GameSocketClient {
   });
 
   final GameLaunchConfig launch;
+
   /// Asked on every (re)connect, so an expired Firebase token is replaced instead of reused.
   final Future<String?> Function({bool forceRefresh}) getToken;
   final void Function(GameSnapshot snapshot) onSnapshot;
   final void Function(bool connected) onStatus;
   final void Function(String message) onError;
 
-  /// The server refused to seat this player (e.g. FORBIDDEN after being kicked, NOT_FOUND after a restart).
+  /// The server refused to seat this player (e.g. FORBIDDEN after leaving, NOT_FOUND after a restart).
   final void Function(String code, String message) onJoinRejected;
 
-  /// This player was removed from the table: `ABANDON` (they left) or `AFK_KICK` (inactivity).
+  /// This player was removed from the table: `ABANDON` (they left).
   final void Function(String reason) onKicked;
   final void Function(String playerId, bool online) onPresence;
   io.Socket? _socket;
@@ -108,9 +109,12 @@ class GameSocketClient {
     });
   }
 
-  void placeBet(int amount, int revision) {
+  void placeBet(int amount, Map<int, int> chips, int revision) {
     _emitWithAck('place-bet', {
       'amount': amount,
+      'chips': {
+        for (final MapEntry(:key, :value) in chips.entries) '$key': value
+      },
       'actionId': createActionId(),
       'expectedRevision': revision,
     });
@@ -130,6 +134,10 @@ class GameSocketClient {
 
   void restartPractice(int revision) {
     _emitControl('restart-game', revision);
+  }
+
+  void resume(int revision) {
+    _emitControl('resume-game', revision);
   }
 
   Future<void> leaveGame() =>

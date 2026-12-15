@@ -59,6 +59,47 @@ void main() {
     expect(chips.seat, {500: 1});
   });
 
+  test('picked chips are the ones that are bet, and survive other moves', () {
+    final chips = PlayerChips(1000, 0);
+    expect(chips.seat, {500: 1, 100: 4, 25: 3, 5: 5});
+    chips
+      ..colorDown(100)
+      ..pick(25)
+      ..pick(25)
+      ..update(1000, 0);
+    expect(chips.picked, {25: 2}, reason: 'another player moved');
+    expect(chips.seat, {500: 1, 100: 3, 25: 5, 5: 5});
+    chips.update(950, 50, bet: {25: 2});
+    expect(chips.felt, {25: 2});
+    expect(chips.picked, isEmpty);
+    expect(worth(chips.seat), 950);
+
+    chips
+      ..update(950, 0)
+      ..pick(100)
+      ..clearPicked();
+    expect(worth(chips.seat), 950);
+    // Picking one amount and betting another falls back to the usual chips.
+    chips
+      ..pick(100)
+      ..update(930, 20);
+    expect(worth(chips.felt), 20);
+    expect(worth(chips.seat), 930);
+  });
+
+  test("another player's bet shows the chips they used, even after changes",
+      () {
+    final seen = PlayerChips(1000, 0)..update(900, 100, bet: {25: 3, 5: 5});
+    expect(seen.felt, {25: 3, 5: 5}, reason: 'not one 100');
+    expect(worth(seen.seat), 900);
+    // Doubled: the same chips again, though this pile no longer holds them.
+    seen.update(800, 200, bet: {25: 6, 5: 10});
+    expect(seen.felt, {25: 6, 5: 10});
+    expect(worth(seen.seat), 800);
+    seen.update(1200, 0);
+    expect(worth(seen.seat), 1200);
+  });
+
   test('chips always match the balance through long random play', () {
     final random = Random(7);
     for (var game = 0; game < 200; game++) {

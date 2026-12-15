@@ -26,10 +26,10 @@ Implement `GameHost.getIdToken` with the host's Firebase ID token (`User.getIdTo
 The inactivity limit is set by the ElBat7a **backend**, not by the Flutter embed: pass `gameConfig: { "turnTimeoutSeconds": N }` (10–300, default 30) in the signed `initialize` request. The screen shows the countdown from the snapshot's `turnDeadlineMs`. It also shows:
 
 - **OFFLINE** on the seat of a player whose connection dropped.
-- A "removed for inactivity" screen when this player is AFK-kicked.
+- **AWAY** on the seat of a player suspended for inactivity, and a Resume playing button when it is this player (development-lobby games only).
 - The server's actual error message when a request is refused, e.g. "Player is not part of this match", with Back instead of an endless spinner.
 
-All of these lead back through `GameHost.onReturnToLobby`.
+The last one leads back through `GameHost.onReturnToLobby`.
 
 `example_host/` is a minimal second host that does exactly this with its own adapter (`ExampleHost`), theme and navigation, and nothing from the standalone app. Its test opens the screen and checks that Back hands navigation to the host. Use it as the template for ElBat7a's adapter.
 
@@ -39,7 +39,9 @@ All of these lead back through `GameHost.onReturnToLobby`.
 
 The table takes visual direction from the dark El-Bat7a loading screen and its red accent, without copying its logo or fonts. Cards are rendered using the [`playing_cards`](https://github.com/bedardjo/playing_cards) Flutter package's default 52-card face and back design, with the backend rank/suit mapped into that package's card model. The dependency and its bundled card artwork are licensed under Apache-2.0; the artwork's upstream source is not stated by the package (see `THIRD_PARTY_NOTICES.md`). Felt and table layout remain native Flutter widgets. The screen is English only and always laid out left to right, whatever the host's locale.
 
-Chips are drawn by the package (values 1, 5, 25, 100, 500): each seat shows its balance as chips, and a bet is paid from that pile and sits on the felt until the hand is settled. The server only tracks amounts; the screen follows each player's chips from one snapshot to the next, so winnings are added to the pile and lost bets leave it. A chip is changed for smaller ones only when the pile cannot pay a bet exactly, and more than ten of one value are changed up. Reopening the table lays out a fresh pile for the current balance. They skip their pop-in animation when the system asks for reduced motion.
+The table animates between snapshots (dealing, the dealer's draws, bets, payouts, gathering and shuffling); the server sends nothing extra for it. Results and buttons wait for the cards. With the system's reduced-motion setting everything appears at once.
+
+Chips are drawn by the package (values 1, 5, 25, 100, 500): each seat shows its balance as chips, and a bet is paid from that pile into the pot in the middle of the table until the hand is settled. The server only tracks amounts; the screen follows each player's chips from one snapshot to the next, so winnings are added to the pile and lost bets leave it. A chip is changed for smaller ones only when the pile cannot pay a bet exactly, and more than ten of one value are changed up. Reopening the table lays out a fresh pile for the current balance. They skip their pop-in animation when the system asks for reduced motion.
 
 Sounds play for bets, the deal and drawn cards. Pass `soundEnabled: false` in `GameLaunchConfig` to follow the host's mute setting; the player can still change it with the speaker button. Browsers block sound until the player has clicked or tapped the page. Licenses: see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
 

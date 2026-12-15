@@ -78,7 +78,7 @@ export class GameController {
   @Post(':gameId/bet')
   @UseGuards(PlayerAuthGuard)
   bet(@Param('gameId') gameId: string, @Req() request: AuthenticatedRequest, @Body() body: PlaceBetDto) {
-    const revision = this.games.submitBet(gameId, request.user.uid, body.amount, body.actionId, body.expectedRevision);
+    const revision = this.games.submitBet(gameId, request.user.uid, body.amount, body.actionId, body.expectedRevision, body.chips);
     return { success: true, actionId: body.actionId, revision };
   }
 

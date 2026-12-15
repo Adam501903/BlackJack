@@ -10,6 +10,8 @@ import { io } from 'socket.io-client';
 // Compiled by `npm test` into dist-test/ (Nest DI needs tsc's decorator metadata), never into dist/, which a
 // running `npm run start:dev` serves from.
 import { AppModule } from '../dist-test/app.module';
+import { GameService } from '../dist-test/game/game.service';
+import { GameState, GameView } from '../src/domain/blackjack';
 import { signInternalRequest } from '../src/platform/platform.client';
 
 describe('HTTP and Socket.IO integration', () => {
@@ -262,6 +264,31 @@ describe('HTTP and Socket.IO integration', () => {
     } finally {
       a.socket.close();
       b.socket.close();
+    }
+  });
+
+  it('lets a suspended player back in over the socket and tells the table', async () => {
+    const games = app!.get(GameService);
+    const lobby = games.createLobby('away-a', 'A', 2);
+    games.joinLobby(lobby.id, 'away-b', 'B');
+    const gameId = games.startLobby(lobby.id, 'away-a').gameId!;
+    const state = (games as unknown as { games: Map<string, GameState> }).games.get(gameId)!;
+    state.players[1].suspendedAt = Date.now();
+    const [a, b] = ['away-a', 'away-b'].map((id) => io(origin, { transports: ['websocket'], auth: { token: `dev:${id}` }, forceNew: true }));
+    try {
+      await Promise.all([once(a, 'connect'), once(b, 'connect')]);
+      await a.emitWithAck('join-game', { gameId, playerId: 'away-a' });
+      const joined = await b.emitWithAck('join-game', { gameId, playerId: 'away-b' }) as GameView;
+      assert.equal(joined.players[1].suspended, true, 'a suspended player can still connect');
+      const refused = await b.emitWithAck('place-bet', { amount: 10, actionId: 'away_bet_1', expectedRevision: 0 }) as { code: string };
+      assert.equal(refused.code, 'CONFLICT');
+      const told = once(a, 'game-state-sync') as Promise<[GameView]>;
+      const ack = await b.emitWithAck('resume-game', { actionId: 'away_resume_1', expectedRevision: 0 }) as { success: boolean };
+      assert.equal(ack.success, true);
+      assert.equal((await told)[0].players[1].suspended, undefined);
+    } finally {
+      a.disconnect();
+      b.disconnect();
     }
   });
 

@@ -77,7 +77,7 @@ class ChipStacks extends StatelessWidget {
                 curve: Curves.easeOutBack,
                 builder: (_, scale, child) =>
                     Transform.scale(scale: scale, child: child),
-                child: _Chip(value: value, size: chipSize),
+                child: PokerChip(value: value, size: chipSize),
               ),
             ),
         ],
@@ -86,8 +86,8 @@ class ChipStacks extends StatelessWidget {
   }
 }
 
-class _Chip extends StatelessWidget {
-  const _Chip({required this.value, required this.size});
+class PokerChip extends StatelessWidget {
+  const PokerChip({super.key, required this.value, required this.size});
 
   final int value;
   final double size;

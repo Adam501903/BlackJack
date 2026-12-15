@@ -125,6 +125,11 @@ export class BetDto {
 }
 
 export class PlaceBetDto extends BetDto {
+  /** Chip counts by value; the rules check that they add up to the amount. */
+  @IsOptional()
+  @IsObject()
+  chips?: Record<string, unknown>;
+
   @IsString()
   @Length(8, 80)
   @Matches(/^[A-Za-z0-9_-]+$/)

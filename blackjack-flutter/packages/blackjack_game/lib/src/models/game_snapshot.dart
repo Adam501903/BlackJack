@@ -46,6 +46,8 @@ class PlayerView {
     this.roundNet = 0,
     this.ready = false,
     this.out,
+    this.suspended = false,
+    this.betChips,
   });
 
   final String id;
@@ -62,6 +64,12 @@ class PlayerView {
   /// 'busted' or 'left' once the player is out of a multiplayer game.
   final String? out;
 
+  /// Went idle: keeps the seat and chips, but is skipped until they rejoin.
+  final bool suspended;
+
+  /// The chips this player put down for their bet, as {value: count}. Doubles and splits are not included.
+  final Map<int, int>? betChips;
+
   factory PlayerView.fromJson(Map<String, Object?> json) => PlayerView(
         id: _string(json['id']),
         name: _string(json['name']),
@@ -76,6 +84,14 @@ class PlayerView {
             : _int(json['roundNet']),
         ready: json['ready'] == true,
         out: json['out'] as String?,
+        suspended: json['suspended'] == true,
+        betChips: json['betChips'] == null
+            ? null
+            : {
+                for (final MapEntry(:key, :value)
+                    in _object(json['betChips']).entries)
+                  int.parse(key): _int(value)
+              },
       );
 }
 
